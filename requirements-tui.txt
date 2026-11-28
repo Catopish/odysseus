@@ -1,0 +1,6 @@
+# odysseus-tui — standalone terminal chat client (scripts/odysseus-tui).
+# Not needed by the server. Python 3.11+.
+textual==8.2.8
+httpx>=0.27
+# Only for Anthropic endpoints; the TUI runs without it.
+anthropic>=2.14

@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""odysseus-tui — terminal chat client that talks to Ollama, llama.cpp,
+OpenAI-compatible APIs and Anthropic directly (no Odysseus server needed).
+
+    odysseus tui                  # open the chat UI
+    odysseus tui --list-models    # print every reachable model
+"""
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VENV = REPO_ROOT / ".venv"
+
+try:
+    import httpx  # noqa: F401
+    import textual  # noqa: F401
+except ImportError:
+    venv_python = VENV / "bin" / "python"
+    if venv_python.exists() and Path(sys.prefix).resolve() != VENV.resolve():
+        os.execv(venv_python, [str(venv_python), __file__, *sys.argv[1:]])
+    sys.exit("odysseus-tui needs textual and httpx: pip install -r requirements-tui.txt")
+
+sys.path.insert(0, str(REPO_ROOT))
+from odysseus_tui.app import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))
