@@ -157,12 +157,15 @@ def _ollama_messages(messages: list[dict], system: str) -> list[dict]:
     for m in messages:
         if m["role"] == "tool":
             out.append({"role": "tool", "content": m["content"], "tool_name": m.get("name", "")})
-        elif m["role"] == "assistant" and m.get("tool_calls"):
-            out.append({
-                "role": "assistant",
-                "content": m.get("content") or "",
-                "tool_calls": [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in m["tool_calls"]],
-            })
+        elif m["role"] == "assistant":
+            msg = {"role": "assistant", "content": m.get("content") or ""}
+            if m.get("tool_calls"):
+                msg["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in m["tool_calls"]]
+            if m.get("reasoning"):
+                # Reasoning models (gpt-oss especially) lose the thread mid tool chain
+                # without their earlier thinking, e.g. garbling arguments.
+                msg["thinking"] = m["reasoning"]
+            out.append(msg)
         else:
             out.append({"role": m["role"], "content": m["content"]})
     return out
@@ -299,6 +302,9 @@ async def _stream_openai(client, ep, model, messages, system, tools) -> AsyncIte
 
 async def _stream_ollama(client, ep, model, messages, system, tools) -> AsyncIterator[Delta]:
     body = {"model": model, "messages": _ollama_messages(messages, system), "stream": True}
+    if ep.context:
+        # Ollama's default 4096-token context silently truncates longer chats.
+        body["options"] = {"num_ctx": ep.context}
     if tools:
         body["tools"] = _function_tools(tools)
     splitter = ThinkSplitter()

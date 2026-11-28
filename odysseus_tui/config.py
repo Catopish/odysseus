@@ -9,6 +9,7 @@ else goes in ~/.config/odysseus-tui/config.toml (or $ODYSSEUS_TUI_CONFIG):
     default_model = "Ollama/qwen3:8b"     # "<endpoint name>/<model>"
     auto_detect = true                    # probe the local ports above
     max_tokens = 64000                    # output cap for Anthropic models
+    ollama_context = 16384                # context Ollama loads models with (its own default is 4096)
 
 Models — one [[models]] entry per model (or per provider, to list all its
 models). Three shapes:
@@ -148,6 +149,7 @@ class Config:
     default_model: str = ""
     auto_detect: bool = True
     max_tokens: int = 64000
+    ollama_context: int = 16384
     tools: bool = True
     brave_api_key: str = ""
     email: list[EmailAccount] = field(default_factory=list)
@@ -318,6 +320,10 @@ def load_config(path: Path | None = None) -> Config:
     dupes = sorted({n for n in names if names.count(n) > 1})
     if dupes:
         raise ConfigError(f"duplicate model/endpoint names: {', '.join(dupes)}")
+    ollama_context = int(raw.get("ollama_context") or 16384)
+    for e in endpoints:
+        if e.kind == "ollama" and not e.context:
+            e.context = ollama_context
     configured_urls = {e.url for e in endpoints}
     for name, kind, url, env in _ENV_ENDPOINTS:
         key = os.environ.get(env, "")
@@ -338,6 +344,7 @@ def load_config(path: Path | None = None) -> Config:
         default_model=str(raw.get("default_model") or ""),
         auto_detect=bool(raw.get("auto_detect", True)),
         max_tokens=int(raw.get("max_tokens") or 64000),
+        ollama_context=ollama_context,
         tools=bool(raw.get("tools", True)),
         brave_api_key=str(raw.get("brave_api_key") or os.environ.get("BRAVE_API_KEY", "")),
         email=email,

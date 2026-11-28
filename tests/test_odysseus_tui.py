@@ -864,3 +864,59 @@ async def test_helipod_reply_records_cost_and_bar(tmp_path, monkeypatch):
     assert reply["usage"] == {"input": 2000, "output": 100, "cached": 500}
     assert reply["cost"] == pytest.approx((1500 * 614 + 500 * 614 + 100 * 2661) / 1e6)
     assert "≈Rp 1.49" in reply["stats"] and "(500 cached)" in reply["stats"]
+
+
+# ── Ollama reasoning replay, context size, empty replies ───────────────
+
+async def test_ollama_gets_reasoning_back_and_a_real_context_size():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, content=json.dumps({"message": {"content": "ok"}, "done": True}).encode())
+
+    history = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "reasoning": "I should list mail first",
+         "tool_calls": [{"id": "c1", "name": "list_emails", "arguments": {}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "list_emails", "content": "[uid 1] hi"},
+    ]
+    ep = Endpoint("Ollama", "ollama", "http://localhost:11434", context=16384)
+    async with _client(handler) as http:
+        await _collect(providers.stream_chat(http, ep, "gpt-oss:20b", history))
+    assert seen["body"]["messages"][1]["thinking"] == "I should list mail first"
+    assert seen["body"]["options"] == {"num_ctx": 16384}
+
+
+def test_ollama_context_default_and_override(tmp_path):
+    cfg = load_config(_write_config(tmp_path, '[[models]]\nname = "box"\nkind = "ollama"\nurl = "http://10.0.0.9:11434"\n'))
+    assert cfg.ollama_context == 16384 and cfg.endpoints[0].context == 16384
+    cfg = load_config(_write_config(tmp_path, 'ollama_context = 32768\n[[models]]\nname = "box"\nkind = "ollama"\n'
+                                              'url = "http://10.0.0.9:11434"\n[[models]]\nname = "big"\nkind = "ollama"\n'
+                                              'url = "http://10.0.0.8:11434"\ncontext = 65536\n'))
+    assert [e.context for e in cfg.endpoints] == [32768, 65536]
+
+
+async def test_empty_model_reply_is_shown_not_swallowed(tmp_path, monkeypatch):
+    from odysseus_tui.app import OdysseusTUI
+    from odysseus_tui.config import Config
+
+    monkeypatch.setenv("ODYSSEUS_TUI_CONFIG", str(tmp_path / "none.toml"))
+
+    def handler(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "m"}]})
+        return httpx.Response(200, content=_sse({"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 11}}))
+
+    store = Store(tmp_path / "data")
+    app = OdysseusTUI(Config(endpoints=[Endpoint("x", "openai", "http://x/v1")], auto_detect=False, tools=False),
+                      store, http=_client(handler))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.press(*"hi", "enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert len(app.query(".error")) == 1
+    reply = store.list()[0].messages[-1]
+    assert "empty reply" in reply["error"] and reply["usage"] == {"input": 900, "output": 11}

@@ -128,6 +128,8 @@ class OdysseusTUI(App):
         for name in [n for n, ep in self.endpoints.items() if ep.local]:
             del self.endpoints[name]
         for ep in found:
+            if ep.kind == "ollama":
+                ep.context = self.config.ollama_context
             self.endpoints.setdefault(ep.name, ep)
 
     async def load_models(self) -> list[tuple[str, list[str], str, str]]:
@@ -386,6 +388,8 @@ class OdysseusTUI(App):
             record["error"] = str(e) or type(e).__name__
         finally:
             waiting.stop()
+            if not (text or reasoning or calls or record.get("error")) and notice != "stopped":
+                record["error"] = "The model returned an empty reply (no text or tool call). Press Ctrl+R to retry."
             record["content"] = "".join(text)
             if reasoning:
                 record["reasoning"] = "".join(reasoning)
