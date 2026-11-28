@@ -18,6 +18,8 @@ from textual.widgets.option_list import Option
 
 from . import __version__, providers
 from .config import Config, ConfigError, Endpoint, config_path, data_dir, load_config
+from .launcher import LocalServers
+from .usage import chat_totals, context_window, fmt_rp, fmt_tokens, helipod_cost, is_helipod, usage_bar
 from .store import Session, Store
 from .tools import Tool, ToolError, build_tools, validate_args
 from .widgets import Approve, AssistantMessage, ChatInput, Confirm, ModelPicker, TextPrompt, ToolCallView, UserMessage
@@ -30,17 +32,23 @@ def _title_from(text: str) -> str:
     return line[:40] + ("…" if len(line) > 40 else "")
 
 
-def _stats(usage: dict, elapsed: float, first_token: float | None, notice: str = "") -> str:
+def _stats(usage: dict, elapsed: float, first_token: float | None, notice: str = "", cost: float | None = None) -> str:
     parts = []
     out = usage.get("output")
-    if out:
+    if usage.get("input"):
+        cached = f" ({fmt_tokens(usage['cached'])} cached)" if usage.get("cached") else ""
+        parts.append(f"↑{fmt_tokens(usage['input'])}{cached} ↓{fmt_tokens(out or 0)}")
+    elif out:
         parts.append(f"{out} tok")
+    if out:
         tps = usage.get("tps")
         if not tps and first_token is not None and elapsed - first_token > 0:
             tps = out / (elapsed - first_token)
         if tps:
             parts.append(f"{tps:.1f} tok/s")
     parts.append(f"{elapsed:.1f}s")
+    if cost is not None:
+        parts.append(f"≈{fmt_rp(cost)}")
     if notice:
         parts.append(notice)
     return "  ·  ".join(parts)
@@ -70,6 +78,7 @@ class OdysseusTUI(App):
         self.model: tuple[str, str] | None = None
         self.http = http
         self.tools: dict[str, Tool] = {}
+        self.servers = LocalServers(store.root / "logs")
         self.tools_on = config.tools
         self.no_tool_models: set[tuple[str, str]] = set()
 
@@ -82,6 +91,7 @@ class OdysseusTUI(App):
                 yield Label("d delete · F2 rename", classes="sidebar-hint")
             with Vertical(id="main"):
                 yield VerticalScroll(id="chat")
+                yield Static("", id="usage-bar")
                 yield ChatInput(id="input", placeholder="Message…  (Enter send · Shift+Enter newline)")
         yield Footer()
 
@@ -104,6 +114,7 @@ class OdysseusTUI(App):
         self.startup_detect()
 
     async def on_unmount(self) -> None:
+        await asyncio.to_thread(self.servers.stop_all)
         if self.http:
             await self.http.aclose()
 
@@ -119,14 +130,18 @@ class OdysseusTUI(App):
         for ep in found:
             self.endpoints.setdefault(ep.name, ep)
 
-    async def load_models(self) -> list[tuple[str, list[str], str]]:
+    async def load_models(self) -> list[tuple[str, list[str], str, str]]:
+        """[(endpoint name, models, error, note)] for the model picker."""
         await self.refresh_endpoints()
 
         async def one(ep: Endpoint):
             try:
-                return ep.name, await providers.list_models(self.http, ep), ""
+                note = ""
+                if ep.launch:
+                    note = "running" if self.servers.running(ep.name) else "starts when picked"
+                return ep.name, await providers.list_models(self.http, ep), "", note
             except Exception as e:  # any failure just marks that endpoint unavailable
-                return ep.name, [], str(e) or type(e).__name__
+                return ep.name, [], str(e) or type(e).__name__, ""
 
         return list(await asyncio.gather(*(one(ep) for ep in self.endpoints.values())))
 
@@ -134,7 +149,7 @@ class OdysseusTUI(App):
     async def startup_detect(self) -> None:
         await self.refresh_endpoints()
         if self.model is None or self.model[0] not in self.endpoints:
-            for name, models, _ in await self.load_models():
+            for name, models, _, _ in await self.load_models():
                 if models:
                     self.set_model((name, models[0]))
                     break
@@ -188,6 +203,7 @@ class OdysseusTUI(App):
                 ))
         await chat.mount_all(widgets)
         chat.anchor()
+        self.update_usage_bar()
 
     def show_welcome(self) -> None:
         chat = self.query_one("#chat", VerticalScroll)
@@ -196,10 +212,10 @@ class OdysseusTUI(App):
             existing.remove()
             return
         local = [ep.name for ep in self.endpoints.values() if ep.local]
-        cloud = [ep.name for ep in self.endpoints.values() if not ep.local]
+        cloud = [ep.name + (" (starts on demand)" if ep.launch else "") for ep in self.endpoints.values() if not ep.local]
         lines = [f"[b]Odysseus TUI[/b] {__version__}", ""]
         lines.append(f"Local servers: {', '.join(local) if local else 'none found (Ollama :11434, llama.cpp :8080, LM Studio :1234)'}")
-        lines.append(f"Other endpoints: {', '.join(cloud) if cloud else 'none'}")
+        lines.append(f"Configured models: {', '.join(cloud) if cloud else 'none (add [[models]] to the config)'}")
         lines.append(f"Tools: {self.tools_summary()}")
         lines.append(f"Config: {config_path()}")
         lines += ["", "Ctrl+O model  ·  Ctrl+N new chat  ·  Ctrl+B chats  ·  Ctrl+T tools  ·  Esc stop  ·  Ctrl+R retry  ·  Ctrl+Q quit"]
@@ -208,7 +224,17 @@ class OdysseusTUI(App):
         else:
             chat.mount(Static("\n".join(lines), id="welcome"))
 
+    def update_usage_bar(self) -> None:
+        bar = self.query_one("#usage-bar", Static)
+        ep_name, model = (self.session.endpoint, self.session.model) if self.session.model else (self.model or ("", ""))
+        text, level = usage_bar(chat_totals(self.session.messages), context_window(self.endpoints.get(ep_name), model))
+        bar.update(text)
+        bar.display = bool(text)
+        bar.set_class(level == "warn", "warn")
+        bar.set_class(level == "full", "full")
+
     def persist(self) -> None:
+        self.update_usage_bar()
         if not self.session.messages:
             return
         self.store.save(self.session)
@@ -258,7 +284,7 @@ class OdysseusTUI(App):
     def tools_summary(self) -> str:
         if not self.tools:
             return "none"
-        parts = []
+        parts = ["calculator"]
         if "web_search" in self.tools:
             parts.append("web search (Brave)")
         parts.append("web fetch")
@@ -270,6 +296,7 @@ class OdysseusTUI(App):
         parts = [self.config.system_prompt] if self.config.system_prompt else []
         if with_tools:
             parts.append(f"Today is {time.strftime('%A, %Y-%m-%d')}.")
+            parts.append("Use the calculate tool for any arithmetic rather than doing it in your head.")
             if "web_search" in self.tools:
                 parts.append("Use web_search for current or uncertain facts and cite the URLs you rely on.")
             if self.config.email:
@@ -323,6 +350,12 @@ class OdysseusTUI(App):
         try:
             if ep is None:
                 raise providers.ProviderError(f"endpoint {ep_name!r} is not available — is the server running?")
+            if ep.launch:
+                waiting.pause()
+                await self.servers.ensure(ep, self.http, widget.set_status)
+                started = time.monotonic()  # stats measure the model, not the server start
+                tick()
+                waiting.resume()
             async for d in providers.stream_chat(
                 self.http, ep, model, session.history(), self.system_prompt(use_tools), self.config.max_tokens, schemas
             ):
@@ -358,7 +391,11 @@ class OdysseusTUI(App):
                 record["reasoning"] = "".join(reasoning)
             if calls:
                 record["tool_calls"] = calls
-            record["stats"] = _stats(usage, time.monotonic() - started, first_token, notice)
+            if usage.get("input") or usage.get("output"):
+                record["usage"] = {k: usage[k] for k in ("input", "output", "cached") if usage.get(k)}
+                if is_helipod(ep):
+                    record["cost"] = helipod_cost(model, record["usage"])
+            record["stats"] = _stats(usage, time.monotonic() - started, first_token, notice, record.get("cost"))
             if record["content"] or record.get("error") or reasoning or calls:
                 session.messages.append(record)
             if session is self.session:

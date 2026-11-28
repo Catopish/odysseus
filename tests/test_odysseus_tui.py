@@ -68,7 +68,7 @@ async def test_openai_stream_text_reasoning_and_usage():
 
     assert "".join(d.text for d in deltas if d.kind == "text") == "Hello"
     assert [d.text for d in deltas if d.kind == "reasoning"] == ["hmm"]
-    assert [d.data for d in deltas if d.kind == "usage"] == [{"input": 5, "output": 2}]
+    assert [d.data for d in deltas if d.kind == "usage"] == [{"input": 5, "output": 2, "cached": None}]
     assert seen["body"]["messages"][0] == {"role": "system", "content": "sys"}
     assert seen["auth"] == "Bearer k"
 
@@ -221,7 +221,8 @@ async def test_app_streams_reply_and_saves_session(tmp_path, monkeypatch):
     assert saved.title == "hello"
     reply = saved.messages[-1]
     assert reply["content"] == "**Hi** there" and reply["reasoning"] == "ok"
-    assert reply["stats"].startswith("3 tok")
+    assert reply["stats"].startswith("↑4 ↓3")
+    assert reply["usage"] == {"input": 4, "output": 3} and "cost" not in reply  # not a Helipod model
 
 
 # ── tool calling ───────────────────────────────────────────────────────
@@ -536,3 +537,330 @@ def test_search_combines_unread_with_date():
     box.imap = lambda: __import__("contextlib").nullcontext(conn)
     assert box.search("INBOX", 20, "", "", "2026-11-27", unread_only=True) == "No messages."
     assert conn.last == ("SEARCH", (None, "UNSEEN", "SINCE", "27-Nov-2026"))
+
+
+# ── [[models]] section and launcher ────────────────────────────────────
+
+def _write_config(tmp_path, text):
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    return path
+
+
+def test_models_section_presets_lan_and_launch(tmp_path, monkeypatch):
+    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    path = _write_config(tmp_path, """
+[[models]]
+name = "deepseek"
+provider = "deepseek"
+model = "deepseek-chat"
+
+[[models]]
+name = "qwen"
+provider = "qwen"
+model = "qwen-max"
+
+[[models]]
+name = "gpu-box"
+url = "http://192.168.1.20:8080/v1/"
+
+[[models]]
+name = "lan-ollama"
+kind = "ollama"
+url = "http://192.168.1.30:11434/api"
+
+[[models]]
+name = "bonsai"
+command = "~/bin/llama-server -m ~/m.gguf --port 8090 --jinja"
+""")
+    cfg = load_config(path)
+    eps = {e.name: e for e in cfg.endpoints}
+    assert set(eps) == {"deepseek", "gpu-box", "lan-ollama", "bonsai"}
+    ds = eps["deepseek"]
+    assert (ds.kind, ds.url, ds.api_key, ds.models) == ("openai", "https://api.deepseek.com/v1", "ds-key", ["deepseek-chat"])
+    assert eps["gpu-box"].url == "http://192.168.1.20:8080/v1" and eps["gpu-box"].models == []
+    assert (eps["lan-ollama"].kind, eps["lan-ollama"].url) == ("ollama", "http://192.168.1.30:11434")
+    b = eps["bonsai"]
+    assert b.launch.port == 8090 and b.url == "http://127.0.0.1:8090/v1" and b.models == ["bonsai"]
+    assert cfg.warnings == ["model 'qwen' skipped: no API key (add DASHSCOPE_API_KEY=... to .env)"]
+
+
+def test_models_section_rejects_bad_entries(tmp_path):
+    for text, message in [
+        ('[[models]]\nname = "x"\nprovider = "nope"\n', "unknown provider"),
+        ('[[models]]\nname = "x"\n', "needs a provider, url or command"),
+        ('[[models]]\nname = "x"\ncommand = "server"\n', "set port"),
+        ('[[models]]\nname = "x"\nurl = "http://a"\n[[endpoints]]\nname = "x"\nurl = "http://b"\n', "duplicate"),
+    ]:
+        with pytest.raises(ConfigError, match=message):
+            load_config(_write_config(tmp_path, text))
+
+
+def test_anthropic_model_entry_suppresses_env_duplicate(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    cfg = load_config(_write_config(tmp_path, '[[models]]\nname = "claude"\nprovider = "anthropic"\nmodel = "claude-opus-5-5"\n'))
+    assert [(e.name, e.kind, e.models) for e in cfg.endpoints] == [("claude", "anthropic", ["claude-opus-5-5"])]
+
+
+FAKE_SERVER = r"""
+import http.server, json, sys, time
+time.sleep(0.5)  # pretend to load a model
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"data": [{"id": "fake"}]}).encode()
+        self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): print("request", self.path, flush=True)
+print("fake server listening", flush=True)
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"""
+
+
+def _free_port():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def test_launcher_starts_waits_and_stops(tmp_path):
+    import shlex
+    import sys
+
+    from odysseus_tui.config import Launch
+    from odysseus_tui.launcher import LocalServers
+
+    script = tmp_path / "fake_server.py"
+    script.write_text(FAKE_SERVER)
+    port = _free_port()
+    ep = Endpoint("fake", "openai", f"http://127.0.0.1:{port}/v1", models=["fake"],
+                  launch=Launch(f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {{port}}", port, 20))
+    servers = LocalServers(tmp_path / "logs")
+    statuses = []
+    async with httpx.AsyncClient() as http:
+        await servers.ensure(ep, http, statuses.append)
+        assert servers.running("fake") and await servers.ready(http, ep)
+        assert any(s.startswith("starting fake") for s in statuses)
+        proc = servers.procs["fake"]
+        servers.stop("fake")
+        assert proc.poll() is not None and not await servers.ready(http, ep)
+    assert "fake server listening" in servers.log_tail("fake")
+
+
+async def test_launcher_reports_crash_with_log_tail(tmp_path):
+    import shlex
+    import sys
+
+    from odysseus_tui.config import Launch
+    from odysseus_tui.launcher import LocalServers
+
+    port = _free_port()
+    cmd = f"{shlex.quote(sys.executable)} -c \"print('model file not found'); raise SystemExit(3)\""
+    ep = Endpoint("broken", "openai", f"http://127.0.0.1:{port}/v1", launch=Launch(cmd, port, 20))
+    servers = LocalServers(tmp_path / "logs")
+    async with httpx.AsyncClient() as http:
+        with pytest.raises(providers.ProviderError, match="exited with code 3(.|\n)*model file not found"):
+            await servers.ensure(ep, http, lambda s: None)
+    assert not servers.procs
+
+
+async def test_launcher_switching_stops_the_previous_server(tmp_path):
+    import shlex
+    import sys
+
+    from odysseus_tui.config import Launch
+    from odysseus_tui.launcher import LocalServers
+
+    script = tmp_path / "fake_server.py"
+    script.write_text(FAKE_SERVER)
+    servers = LocalServers(tmp_path / "logs")
+    eps = []
+    for name in ("one", "two"):
+        port = _free_port()
+        eps.append(Endpoint(name, "openai", f"http://127.0.0.1:{port}/v1",
+                            launch=Launch(f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {{port}}", port, 20)))
+    async with httpx.AsyncClient() as http:
+        await servers.ensure(eps[0], http, lambda s: None)
+        first = servers.procs["one"]
+        await servers.ensure(eps[1], http, lambda s: None)
+        assert first.poll() is not None and list(servers.procs) == ["two"]
+    servers.stop_all()
+
+
+# ── calculator ─────────────────────────────────────────────────────────
+
+def test_calculate_arithmetic_functions_and_variables():
+    from odysseus_tui.tools.calc import calculate
+
+    assert calculate("2 + 3 * 4") == "14"
+    assert calculate("2^10") == "1024"
+    assert calculate("7 / 2") == "3.5" and calculate("10 / 2") == "5"
+    assert calculate("sqrt(2)") == "1.4142135623730951"
+    assert calculate("round(pi, 4)") == "3.1416"
+    assert calculate("factorial(25)") == "15511210043330985984000000"
+    assert calculate("mean([2, 4, 9]); max(3, 8, 1)") == "5\n8"
+    assert calculate("price = 120; tax = price * 0.11; price + tax") == "price = 120\ntax = 13.2\n133.2"
+    assert calculate("1 < 2 <= 2; 3 == 4") == "true\nfalse"
+    assert calculate("12 × 3 ÷ 4") == "9"
+
+
+@pytest.mark.parametrize("expression, message", [
+    ("__import__('os').system('ls')", "unsupported syntax"),
+    ("__import__('os')", "unknown function"),
+    ("open('/etc/passwd')", "unknown function"),
+    ("(1).__class__", "unsupported syntax"),
+    ("9**9**9", "exponents are limited"),
+    ("factorial(100000)", "factorial is limited"),
+    ("1/0", "division by zero"),
+    ("x + 1", "unknown name"),
+    ("2 +", "cannot parse"),
+    ("'a' * 3", "unsupported syntax"),
+])
+def test_calculate_rejects_unsafe_or_runaway_input(expression, message):
+    from odysseus_tui.tools import ToolError
+    from odysseus_tui.tools.calc import calculate
+
+    with pytest.raises(ToolError, match=message):
+        calculate(expression)
+
+
+# ── Helipod gateway ────────────────────────────────────────────────────
+
+def test_helipod_preset_and_max_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("HELIPOD_AI_KEY", "hel_ai_test")
+    path = _write_config(tmp_path, '[[models]]\nname = "helipod"\nprovider = "helipod"\nmax_tokens = 8000\n')
+    (ep,) = [e for e in load_config(path).endpoints if e.name == "helipod"]
+    assert (ep.kind, ep.url, ep.api_key, ep.models, ep.max_tokens) == (
+        "openai", "https://ai.helipod.io/v1", "hel_ai_test", [], 8000)
+
+
+async def test_gateway_keepalive_comments_max_tokens_and_request_id():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        if seen["body"]["model"] == "broke":
+            return httpx.Response(402, headers={"x-request-id": "req_123"},
+                                  json={"error": {"message": "AI balance is empty", "code": "insufficient_balance"}})
+        return httpx.Response(200, content=b": waiting for the model\n\n" + _sse(
+            {"choices": [{"delta": {"reasoning_content": "think"}}]},
+            {"choices": [{"delta": {"content": "Hi"}}]},
+        ))
+
+    ep = Endpoint("helipod", "openai", "https://ai.helipod.io/v1", api_key="k", max_tokens=4000)
+    async with _client(handler) as http:
+        deltas = await _collect(providers.stream_chat(http, ep, "deepseek-v4.1-flash", [{"role": "user", "content": "q"}]))
+        assert [(d.kind, d.text) for d in deltas] == [("reasoning", "think"), ("text", "Hi")]
+        assert seen["body"]["max_tokens"] == 4000
+        with pytest.raises(providers.ProviderError, match=r"402: AI balance is empty \(request id req_123\)"):
+            await _collect(providers.stream_chat(http, ep, "broke", [{"role": "user", "content": "q"}]))
+
+
+# ── token usage and Helipod cost ───────────────────────────────────────
+
+def test_helipod_cost_uses_cached_peak_and_long_prompt_prices():
+    from datetime import datetime, timezone
+
+    from odysseus_tui.usage import helipod_cost, is_peak
+
+    off_peak = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)   # Saturday
+    peak = datetime(2026, 11, 30, 2, 30, tzinfo=timezone.utc)       # Monday 09:30 WIB
+    assert not is_peak(off_peak) and is_peak(peak)
+
+    usage = {"input": 1_000_000, "cached": 400_000, "output": 100_000}
+    # qwen3.7-flash: in 614 / cached 614 / out 2661 per 1M
+    assert helipod_cost("qwen3.7-flash", usage, off_peak) == pytest.approx(600_000 * 614e-6 + 400_000 * 614e-6 + 100_000 * 2661e-6)
+    # deepseek-v4.1-flash doubles at peak
+    cheap = helipod_cost("deepseek-v4.1-flash", usage, off_peak)
+    assert cheap == pytest.approx(600_000 * 2670e-6 + 400_000 * 53e-6 + 100_000 * 10680e-6)
+    assert helipod_cost("deepseek-v4.1-flash", usage, peak) == pytest.approx(600_000 * 5340e-6 + 400_000 * 107e-6 + 100_000 * 21360e-6)
+    # minimax-m3 has a pricier tier for prompts over 512K
+    assert helipod_cost("minimax-m3", {"input": 600_000, "output": 0}, off_peak) == pytest.approx(600_000 * 10680e-6)
+    assert helipod_cost("unknown-model", usage, off_peak) is None
+
+
+def test_chat_totals_and_usage_bar_levels():
+    from odysseus_tui.usage import chat_totals, usage_bar
+
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "usage": {"input": 2000, "output": 300}, "cost": 1.5},
+        {"role": "tool", "content": "r"},
+        {"role": "assistant", "content": "a", "usage": {"input": 5000, "output": 700}, "cost": 3.25},
+        {"role": "assistant", "content": "", "error": "boom"},
+    ]
+    totals = chat_totals(messages)
+    assert totals == {"requests": 2, "input": 7000, "output": 1000, "cost": 4.75, "context": 5700}
+    text, level = usage_bar(totals, 100_000)
+    assert text == "this chat: 2 requests  ·  ↑7.0k in  ↓1.0k out  ·  context 5.7k / 100k (6%)  ·  ≈Rp 4.75"
+    assert level == ""
+    assert usage_bar(totals, 8000)[1] == "warn"
+    text, level = usage_bar(totals, 6000)
+    assert level == "full" and text.endswith("Ctrl+N for a new chat")
+    assert usage_bar(chat_totals([{"role": "assistant", "usage": {"input": 10, "output": 5}}]), None)[0] == \
+        "this chat: 1 request  ·  ↑10 in  ↓5 out  ·  context 15"
+
+
+def test_context_window_from_config_command_and_helipod(tmp_path, monkeypatch):
+    from odysseus_tui.usage import context_window
+
+    monkeypatch.setenv("HELIPOD_AI_KEY", "k")
+    cfg = load_config(_write_config(tmp_path, """
+[[models]]
+name = "bonsai"
+command = "llama-server -m m.gguf -ngl 99 -c 65536 --port 8090"
+
+[[models]]
+name = "lan"
+url = "http://10.0.0.5:8080/v1"
+context = 32768
+
+[[models]]
+name = "helipod"
+provider = "helipod"
+"""))
+    eps = {e.name: e for e in cfg.endpoints}
+    assert context_window(eps["bonsai"], "bonsai") == 65536
+    assert context_window(eps["lan"], "x") == 32768
+    assert context_window(eps["helipod"], "hy3") == 256_000
+    assert context_window(eps["helipod"], "not-listed") is None
+
+
+async def test_helipod_reply_records_cost_and_bar(tmp_path, monkeypatch):
+    from odysseus_tui.app import OdysseusTUI
+    from odysseus_tui.config import Config
+
+    monkeypatch.setenv("ODYSSEUS_TUI_CONFIG", str(tmp_path / "none.toml"))
+
+    def handler(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "qwen3.7-flash"}]})
+        return httpx.Response(200, content=_sse(
+            {"choices": [{"delta": {"content": "Hi"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 2000, "completion_tokens": 100,
+                                      "prompt_tokens_details": {"cached_tokens": 500}}},
+        ))
+
+    config = Config(endpoints=[Endpoint("helipod", "openai", "https://ai.helipod.io/v1", api_key="k")],
+                    auto_detect=False, tools=False)
+    store = Store(tmp_path / "data")
+    app = OdysseusTUI(config, store, http=_client(handler))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.press(*"hello", "enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        bar = str(app.query_one("#usage-bar").render())
+        assert "↑2.0k in" in bar and "context 2.1k / 1.00M" in bar and "≈Rp" in bar
+
+    reply = store.list()[0].messages[-1]
+    assert reply["usage"] == {"input": 2000, "output": 100, "cached": 500}
+    assert reply["cost"] == pytest.approx((1500 * 614 + 500 * 614 + 100 * 2661) / 1e6)
+    assert "≈Rp 1.49" in reply["stats"] and "(500 cached)" in reply["stats"]

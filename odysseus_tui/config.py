@@ -10,17 +10,37 @@ else goes in ~/.config/odysseus-tui/config.toml (or $ODYSSEUS_TUI_CONFIG):
     auto_detect = true                    # probe the local ports above
     max_tokens = 64000                    # output cap for Anthropic models
 
-    [[endpoints]]
-    name = "gpu-box"
-    kind = "openai"                       # openai | ollama | anthropic
-    url = "http://192.168.1.20:8080/v1"
+Models — one [[models]] entry per model (or per provider, to list all its
+models). Three shapes:
 
-    [[endpoints]]
-    name = "Groq"
-    kind = "openai"
-    url = "https://api.groq.com/openai/v1"
-    api_key_env = "GROQ_API_KEY"          # or api_key = "..."
-    models = ["llama-3.3-70b-versatile"]  # optional; skips /models discovery
+    # 1. A cloud API. `provider` fills in the URL and the key's env var
+    #    (see PROVIDERS below); put the key itself in .env.
+    [[models]]
+    name = "deepseek"
+    provider = "deepseek"                 # key from $DEEPSEEK_API_KEY
+    model = "deepseek-chat"               # omit to list every model the API offers
+
+    # 2. A server the TUI starts when you pick the model and stops when you
+    #    quit (only one TUI-started server runs at a time). {port} is
+    #    replaced with `port`.
+    [[models]]
+    name = "bonsai"
+    port = 8090
+    command = "~/llama/bin/llama-server -m ~/models/bonsai.gguf -ngl 99 -c 65536 --jinja --port {port}"
+    ready_timeout = 300                   # seconds to wait for the model to load
+
+    # 3. A server elsewhere, e.g. on the local network.
+    [[models]]
+    name = "gpu-box"
+    url = "http://192.168.1.20:8080/v1"   # OpenAI-compatible (llama.cpp, vLLM, LM Studio, ...)
+    # kind = "ollama"                     # for an Ollama host: url = "http://192.168.1.30:11434"
+
+Any entry can also set api_key / api_key_env, kind (openai | ollama |
+anthropic) and url to override the preset, and max_tokens to cap output
+(reasoning models spend part of it thinking, so keep it generous), and context
+(the model's context window, shown in the chat usage bar; read from -c for
+launched llama.cpp servers and known for Helipod models). The older [[endpoints]] section
+(name, kind, url, api_key(_env), models = [...]) still works.
 
 Secrets can live in a .env file next to this config (KEY=VALUE lines, e.g.
 GMAIL_APP_PASSWORD=...); variables already exported in the shell take priority.
@@ -52,6 +72,24 @@ from pathlib import Path
 
 KINDS = ("openai", "ollama", "anthropic")
 
+# provider preset -> (kind, base url, env var holding the key)
+PROVIDERS = {
+    "anthropic": ("anthropic", "", "ANTHROPIC_API_KEY"),
+    "openai": ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "deepseek": ("openai", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    "qwen": ("openai", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
+    "openrouter": ("openai", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    "groq": ("openai", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    "mistral": ("openai", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    "gemini": ("openai", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    "xai": ("openai", "https://api.x.ai/v1", "XAI_API_KEY"),
+    "moonshot": ("openai", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY"),
+    "together": ("openai", "https://api.together.xyz/v1", "TOGETHER_API_KEY"),
+    # Helipod AI Gateway: Claude, GPT, Gemini, DeepSeek, GLM, Kimi, Qwen, ... behind one key.
+    "helipod": ("openai", "https://ai.helipod.io/v1", "HELIPOD_AI_KEY"),
+    "ollama": ("ollama", "http://localhost:11434", ""),
+}
+
 
 def config_path() -> Path:
     return Path(os.environ.get("ODYSSEUS_TUI_CONFIG", "~/.config/odysseus-tui/config.toml")).expanduser()
@@ -62,6 +100,14 @@ def data_dir() -> Path:
 
 
 @dataclass
+class Launch:
+    """How to start a model server that the TUI owns."""
+    command: str
+    port: int
+    ready_timeout: float = 300.0
+
+
+@dataclass
 class Endpoint:
     name: str
     kind: str
@@ -69,6 +115,9 @@ class Endpoint:
     api_key: str = ""
     models: list[str] = field(default_factory=list)
     local: bool = False
+    launch: Launch | None = None
+    max_tokens: int | None = None  # per-model output cap; None = the server's default
+    context: int | None = None  # context window in tokens, for the chat usage bar
 
 
 @dataclass
@@ -140,6 +189,57 @@ class MissingPassword(ConfigError):
     pass
 
 
+class MissingKey(ConfigError):
+    pass
+
+
+def _model_entry(raw: dict, index: int) -> Endpoint:
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        raise ConfigError(f"models[{index}] needs a name")
+    provider = str(raw.get("provider") or "").strip().lower()
+    if provider and provider not in PROVIDERS:
+        raise ConfigError(f"model {name!r}: unknown provider {provider!r} (known: {', '.join(PROVIDERS)})")
+    kind, url, key_env = PROVIDERS.get(provider, ("openai", "", ""))
+    kind = str(raw.get("kind") or kind).strip().lower()
+    if kind not in KINDS:
+        raise ConfigError(f"model {name!r}: kind must be one of {', '.join(KINDS)}")
+
+    model = raw.get("model")
+    models = [str(m) for m in model] if isinstance(model, list) else [str(model)] if model else []
+
+    launch = None
+    if raw.get("command"):
+        port = raw.get("port")
+        if not isinstance(port, int):
+            m = re.search(r"--port[ =](\d+)", str(raw["command"]))
+            port = int(m.group(1)) if m else None
+        if not port:
+            raise ConfigError(f"model {name!r}: set port (the command's server port)")
+        launch = Launch(str(raw["command"]), port, float(raw.get("ready_timeout") or 300))
+        url = f"http://127.0.0.1:{port}/v1"
+        models = models or [name]  # single-model servers answer to any model name
+    url = str(raw.get("url") or url).strip().rstrip("/")
+    if not url and kind != "anthropic":
+        raise ConfigError(f"model {name!r} needs a provider, url or command")
+    if kind == "ollama" and url.endswith("/api"):
+        url = url[: -len("/api")]
+
+    api_key = str(raw.get("api_key") or "")
+    key_env = str(raw.get("api_key_env") or key_env)
+    if not api_key and key_env:
+        api_key = os.environ.get(key_env, "")
+        if not api_key and not launch and kind != "ollama":
+            raise MissingKey(f"model {name!r} skipped: no API key (add {key_env}=... to .env)")
+    max_tokens = int(raw["max_tokens"]) if raw.get("max_tokens") else None
+    context = int(raw["context"]) if raw.get("context") else None
+    if context is None and launch:
+        m = re.search(r"(?:^|\s)(?:-c|--ctx-size)[ =](\d+)", launch.command)
+        context = int(m.group(1)) if m and int(m.group(1)) > 0 else None
+    return Endpoint(name=name, kind=kind, url=url, api_key=api_key, models=models, launch=launch,
+                    max_tokens=max_tokens, context=context)
+
+
 def _email_account(raw: dict, index: int) -> EmailAccount:
     name = str(raw.get("name") or raw.get("address") or "").strip()
     missing = [k for k in ("address", "imap_host", "smtp_host") if not raw.get(k)]
@@ -207,16 +307,25 @@ def load_config(path: Path | None = None) -> Config:
         except tomllib.TOMLDecodeError as e:
             raise ConfigError(f"{path}: {e}") from e
 
+    warnings, email = [], []
     endpoints = [_endpoint(e, i) for i, e in enumerate(raw.get("endpoints") or [])]
-    names = {e.name for e in endpoints}
-    if len(names) != len(endpoints):
-        raise ConfigError("endpoint names must be unique")
+    for i, m in enumerate(raw.get("models") or []):
+        try:
+            endpoints.append(_model_entry(m, i))
+        except MissingKey as w:
+            warnings.append(str(w))
+    names = [e.name for e in endpoints]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise ConfigError(f"duplicate model/endpoint names: {', '.join(dupes)}")
+    configured_urls = {e.url for e in endpoints}
     for name, kind, url, env in _ENV_ENDPOINTS:
         key = os.environ.get(env, "")
-        if key and name not in names:
+        if key and name not in names and url not in configured_urls:
+            if kind == "anthropic" and any(e.kind == "anthropic" and not e.url for e in endpoints):
+                continue
             endpoints.append(Endpoint(name=name, kind=kind, url=url, api_key=key))
 
-    warnings, email = [], []
     for i, e in enumerate(raw.get("email") or []):
         try:
             email.append(_email_account(e, i))

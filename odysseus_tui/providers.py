@@ -86,16 +86,21 @@ def _headers(ep: Endpoint) -> dict:
     return {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
 
 
-def _error_text(body: bytes, status: int) -> str:
+def _error_text(body: bytes, status: int, request_id: str = "") -> str:
+    suffix = f" (request id {request_id})" if request_id else ""
     try:
         data = json.loads(body)
     except ValueError:
         text = body.decode(errors="replace").strip()
-        return f"HTTP {status}: {text[:300]}" if text else f"HTTP {status}"
+        return (f"HTTP {status}: {text[:300]}" if text else f"HTTP {status}") + suffix
     err = data.get("error", data) if isinstance(data, dict) else data
     if isinstance(err, dict):
         err = err.get("message") or json.dumps(err)
-    return f"HTTP {status}: {err}"
+    return f"HTTP {status}: {err}{suffix}"
+
+
+def _request_id(r: httpx.Response) -> str:
+    return r.headers.get("x-request-id") or r.headers.get("request-id") or ""
 
 
 # Conversation messages are stored provider-neutral:
@@ -241,13 +246,15 @@ async def _stream_openai(client, ep, model, messages, system, tools) -> AsyncIte
     }
     if tools:
         body["tools"] = _function_tools(tools)
+    if ep.max_tokens:
+        body["max_tokens"] = ep.max_tokens
     splitter = ThinkSplitter()
     calls: dict[int, dict] = {}
     async with client.stream(
         "POST", f"{ep.url}/chat/completions", json=body, headers=_headers(ep), timeout=STREAM_TIMEOUT
     ) as r:
         if r.status_code >= 400:
-            raise ProviderError(_error_text(await r.aread(), r.status_code))
+            raise ProviderError(_error_text(await r.aread(), r.status_code, _request_id(r)))
         async for line in r.aiter_lines():
             if not line.startswith("data:"):
                 continue
@@ -263,7 +270,9 @@ async def _stream_openai(client, ep, model, messages, system, tools) -> AsyncIte
                 raise ProviderError(err.get("message", str(err)) if isinstance(err, dict) else str(err))
             if chunk.get("usage"):
                 u = chunk["usage"]
-                yield Delta("usage", data={"input": u.get("prompt_tokens"), "output": u.get("completion_tokens")})
+                cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+                yield Delta("usage", data={"input": u.get("prompt_tokens"), "output": u.get("completion_tokens"),
+                                           "cached": cached})
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
@@ -373,7 +382,7 @@ async def _stream_anthropic(ep, model, messages, system, max_tokens, tools) -> A
     sdk = _anthropic_client(ep)
     params = {
         "model": model,
-        "max_tokens": max_tokens,
+        "max_tokens": ep.max_tokens or max_tokens,
         "messages": _anthropic_messages(messages),
         "thinking": {"type": "adaptive", "display": "summarized"},
     }
@@ -419,7 +428,11 @@ async def _stream_anthropic(ep, model, messages, system, max_tokens, tools) -> A
             raise ProviderError(f"the model produced malformed tool input: {e}") from e
 
     yield Delta("raw", data={"content": final.to_dict()["content"]})
-    yield Delta("usage", data={"input": final.usage.input_tokens, "output": final.usage.output_tokens})
+    u = final.usage
+    cache_read = getattr(u, "cache_read_input_tokens", None) or 0
+    cache_write = getattr(u, "cache_creation_input_tokens", None) or 0
+    yield Delta("usage", data={"input": u.input_tokens + cache_read + cache_write, "output": u.output_tokens,
+                               "cached": cache_read})
     if final.stop_reason == "refusal":
         yield Delta("notice", "declined (refusal)")
     elif final.stop_reason == "max_tokens":

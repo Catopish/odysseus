@@ -42,6 +42,22 @@ Screen {
     padding: 1 2;
 }
 
+#usage-bar {
+    height: auto;
+    margin: 0 2;
+    padding: 0 1;
+    color: $text-muted;
+}
+
+#usage-bar.warn {
+    color: $warning;
+}
+
+#usage-bar.full {
+    color: $error;
+    text-style: bold;
+}
+
 #input {
     height: auto;
     min-height: 3;

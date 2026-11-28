@@ -147,7 +147,7 @@ class ModelPicker(ModalScreen[tuple[str, str] | None]):
     def __init__(self, current: tuple[str, str] | None) -> None:
         super().__init__()
         self.current = current
-        self.entries: list[tuple[str, list[str], str]] = []
+        self.entries: list[tuple[str, list[str], str, str]] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker", classes="dialog"):
@@ -170,14 +170,14 @@ class ModelPicker(ModalScreen[tuple[str, str] | None]):
         query = query.lower()
         total = 0
         highlight = None
-        for ep_name, models, error in self.entries:
+        for ep_name, models, error, note in self.entries:
             shown = [m for m in models if query in m.lower() or query in ep_name.lower()]
             if error and not query:
                 options.add_option(Option(Text.assemble((ep_name, "bold"), ("  " + error, "red")), disabled=True))
                 continue
             if not shown:
                 continue
-            options.add_option(Option(Text(ep_name, style="bold"), disabled=True))
+            options.add_option(Option(Text.assemble((ep_name, "bold"), ("  " + note if note else "", "dim")), disabled=True))
             for model in shown:
                 if (ep_name, model) == self.current:
                     highlight = options.option_count

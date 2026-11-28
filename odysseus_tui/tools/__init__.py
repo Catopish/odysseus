@@ -78,10 +78,11 @@ def clip(text: str, limit: int = MAX_RESULT_CHARS) -> str:
 
 
 def build_tools(config: Config, http: httpx.AsyncClient) -> dict[str, Tool]:
+    from .calc import calc_tools
     from .email import email_tools
     from .web import web_tools
 
-    tools = web_tools(http, config.brave_api_key)
+    tools = calc_tools() + web_tools(http, config.brave_api_key)
     if config.email:
         tools += email_tools(config.email)
     return {t.name: t for t in tools}
