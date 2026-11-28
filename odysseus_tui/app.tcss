@@ -190,3 +190,40 @@ ModelPicker, TextPrompt, Confirm, Approve {
 #picker-status, .hint {
     color: $text-muted;
 }
+
+NotesScreen, NoteEditor {
+    align: center middle;
+    background: $background 60%;
+}
+
+.dialog.notes {
+    width: 95%;
+    max-width: 140;
+    height: 90%;
+}
+
+#note-list {
+    width: 38;
+    height: 1fr;
+    border: none;
+    border-right: tall $panel;
+}
+
+#note-view-box {
+    width: 1fr;
+    height: 1fr;
+    padding: 0 1;
+}
+
+.dialog.editor {
+    height: 85%;
+}
+
+#note-body {
+    height: 1fr;
+    margin: 1 0;
+}
+
+#notes-body {
+    height: 1fr;
+}

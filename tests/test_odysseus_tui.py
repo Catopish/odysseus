@@ -920,3 +920,352 @@ async def test_empty_model_reply_is_shown_not_swallowed(tmp_path, monkeypatch):
         assert len(app.query(".error")) == 1
     reply = store.list()[0].messages[-1]
     assert "empty reply" in reply["error"] and reply["usage"] == {"input": 900, "output": 11}
+
+
+# ── memory and presets ─────────────────────────────────────────────────
+
+async def test_memory_tool_add_dedupe_search_edit_delete(tmp_path):
+    from odysseus_tui.memory import MemoryStore
+    from odysseus_tui.tools.memory import memory_tools
+
+    store = MemoryStore(tmp_path / "memory.json")
+    (tool,) = memory_tools(store)
+    out = await tool.run({"action": "add", "text": "Prefers  answers in Indonesian", "category": "preference"})
+    assert out.startswith("Saved: [") and "(preference) Prefers answers in Indonesian" in out
+    assert (await tool.run({"action": "add", "text": "prefers answers in indonesian"})).startswith("Already saved")
+    await tool.run({"action": "add", "text": "Works on the Odysseus project"})
+    assert "Odysseus" in await tool.run({"action": "search", "text": "odysseus"})
+    mid = store.all()[1]["id"]
+    assert "Leads" in await tool.run({"action": "edit", "memory_id": mid[:4], "text": "Leads the Odysseus TUI port"})
+    assert (await tool.run({"action": "list", "category": "preference"})).count("\n") == 0
+    await tool.run({"action": "delete", "memory_id": mid})
+    assert [m["text"] for m in store.all()] == ["Prefers answers in Indonesian"]
+
+
+async def test_memory_tool_errors_are_actionable(tmp_path):
+    from odysseus_tui.memory import MemoryStore
+    from odysseus_tui.tools import ToolError
+    from odysseus_tui.tools.memory import memory_tools
+
+    (tool,) = memory_tools(MemoryStore(tmp_path / "m.json"))
+    with pytest.raises(ToolError, match="needs memory_id"):
+        await tool.run({"action": "delete"})
+    with pytest.raises(ToolError, match="no single memory"):
+        await tool.run({"action": "edit", "memory_id": "nope", "text": "x"})
+
+
+def test_memory_prompt_block_is_capped_and_keeps_newest(tmp_path):
+    from odysseus_tui.memory import MemoryStore
+
+    store = MemoryStore(tmp_path / "m.json")
+    for i in range(50):
+        store.add(f"fact number {i} " + "x" * 80)
+    block = store.prompt_block(with_ids=False, limit_chars=1000)
+    assert len(block) <= 1000 and "fact number 49" in block and "fact number 0 " not in block
+    assert "[" not in block.split(")")[0]  # no ids when the model can't edit
+
+
+def test_presets_config(tmp_path):
+    cfg = load_config(_write_config(tmp_path, '[[presets]]\nname = "tr"\nsystem_prompt = "Translate."\n'
+                                              'model = "helipod/qwen3.7-flash"\ntools = false\n'))
+    (p,) = cfg.presets
+    assert (p.name, p.system_prompt, p.model, p.tools) == ("tr", "Translate.", "helipod/qwen3.7-flash", False)
+    with pytest.raises(ConfigError, match="model must look like"):
+        load_config(_write_config(tmp_path, '[[presets]]\nname = "x"\nsystem_prompt = "y"\nmodel = "nomodel"\n'))
+
+
+async def test_preset_and_memory_shape_the_system_prompt(tmp_path, monkeypatch):
+    from odysseus_tui.app import OdysseusTUI
+    from odysseus_tui.config import Config, Preset
+
+    monkeypatch.setenv("ODYSSEUS_TUI_CONFIG", str(tmp_path / "none.toml"))
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "m"}]})
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, content=_sse({"choices": [{"delta": {"content": "ok"}}]}))
+
+    config = Config(endpoints=[Endpoint("x", "openai", "http://x/v1")], auto_detect=False, system_prompt="Default prompt.",
+                    presets=[Preset("pirate", "Talk like a pirate.", tools=False)])
+    store = Store(tmp_path / "data")
+    app = OdysseusTUI(config, store, http=_client(handler))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        app.memory.add("Name is Al", "fact")
+        await pilot.press(*"hi", "enter")
+        await app.workers.wait_for_complete()
+        system = seen[-1]["messages"][0]["content"]
+        assert system.startswith("Default prompt.") and "[" in system and "Name is Al" in system
+        assert any(t["function"]["name"] == "manage_memory" for t in seen[-1]["tools"])
+
+        await pilot.press("f3")
+        await pilot.pause()
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert app.session.preset == "pirate" and app.tools_on is False
+        await pilot.press(*"again", "enter")
+        await app.workers.wait_for_complete()
+        system = seen[-1]["messages"][0]["content"]
+        assert system.startswith("Talk like a pirate.") and "Name is Al" in system and "tools" not in seen[-1]
+    assert store.list()[0].preset == "pirate"
+
+
+# ── notes ──────────────────────────────────────────────────────────────
+
+async def test_notes_tool_checklists_toggle_update_and_search(tmp_path):
+    from odysseus_tui.notes import NotesStore
+    from odysseus_tui.tools.notes import notes_tools
+
+    store = NotesStore(tmp_path / "notes.json")
+    manage, delete = notes_tools(store)
+    out = await manage.run({"action": "add", "title": "Groceries", "label": "home",
+                            "checklist_items": [{"text": "rice"}, {"text": "eggs", "done": True}, {"text": "coffee"}]})
+    assert "1/3 done" in out and "0: [ ] rice" in out and "1: [x] eggs" in out
+    nid = store.all()[0]["id"]
+    out = await manage.run({"action": "toggle_item", "id": nid[:4], "index": 0})
+    assert "2/3 done" in out and "0: [x] rice" in out
+    out = await manage.run({"action": "toggle_item", "id": nid, "index": 0, "done": True})
+    assert "0: [x] rice" in out  # explicit state, not a flip
+    out = await manage.run({"action": "update", "id": nid, "pinned": True, "due_date": "2026-12-01"})
+    assert "📌" in out and "due 2026-12-01 09:00" in out
+    await manage.run({"action": "add", "title": "Trip ideas", "content": "Bali in March"})
+    assert "Trip ideas" in await manage.run({"action": "search", "query": "bali"})
+    lines = (await manage.run({"action": "list"})).splitlines()
+    assert "Groceries" in lines[0]  # pinned first
+    await manage.run({"action": "update", "id": nid, "archived": True})
+    assert "Groceries" not in await manage.run({"action": "list"})
+    assert "Groceries" in await manage.run({"action": "list", "archived": True})
+    assert delete.confirm({"id": nid}).startswith("Delete the note “Groceries”")
+    assert "Deleted" in await delete.run({"id": nid})
+
+
+async def test_notes_tool_errors(tmp_path):
+    from odysseus_tui.notes import NotesStore
+    from odysseus_tui.tools import ToolError
+    from odysseus_tui.tools.notes import notes_tools
+
+    manage, _ = notes_tools(NotesStore(tmp_path / "n.json"))
+    note = await manage.run({"action": "add", "title": "x", "content": "- [ ] only"})
+    nid = note.split("[", 1)[1][:8]
+    with pytest.raises(ToolError, match="has 1 checklist item"):
+        await manage.run({"action": "toggle_item", "id": nid, "index": 5})
+    with pytest.raises(ToolError, match="due_date must look like"):
+        await manage.run({"action": "update", "id": nid, "due_date": "next tuesday"})
+    with pytest.raises(ToolError, match="needs id"):
+        await manage.run({"action": "get"})
+
+
+def test_due_dates_and_reminders(tmp_path):
+    from datetime import datetime
+
+    from odysseus_tui.notes import NotesStore, parse_due
+
+    assert parse_due("2026-11-29 14:30") == "2026-11-29T14:30"
+    assert parse_due("2026-11-29") == "2026-11-29T09:00"
+    store = NotesStore(tmp_path / "n.json")
+    store.add("call bank", due_date="2026-11-28T10:00")
+    store.add("later", due_date="2026-12-25T10:00")
+    store.add("old archived", due_date="2026-11-01T10:00", archived=True)
+    due = store.due_reminders(datetime(2026, 11, 28, 10, 5))
+    assert [n["title"] for n in due] == ["call bank"]
+    store.mark_reminded(due[0]["id"])
+    assert store.due_reminders(datetime(2026, 11, 28, 10, 6)) == []
+    store.update(due[0]["id"], due_date="2026-11-28T11:00")  # a new time re-arms the reminder
+    assert len(store.due_reminders(datetime(2026, 11, 28, 11, 0))) == 1
+
+
+async def test_notes_screen_new_edit_and_reminder(tmp_path, monkeypatch):
+    from odysseus_tui.app import OdysseusTUI
+    from odysseus_tui.config import Config
+
+    monkeypatch.setenv("ODYSSEUS_TUI_CONFIG", str(tmp_path / "none.toml"))
+    store = Store(tmp_path / "data")
+    app = OdysseusTUI(Config(auto_detect=False), store, http=_client(lambda r: httpx.Response(404)))
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.notes.add("Pay rent", "- [ ] transfer", due_date="2020-01-01T09:00")
+        app.check_reminders()
+        assert app.notes.all()[0]["reminded"] is True
+        await pilot.press("f5")
+        await pilot.pause()
+        await pilot.press("n")
+        await pilot.pause()
+        await pilot.press(*"Shopping")
+        await pilot.press("tab", *"milk", "ctrl+s")
+        await pilot.pause()
+        assert [n["title"] for n in app.notes.ordered()][0] == "Shopping"
+        await pilot.press("down")  # to "Pay rent"
+        await pilot.pause()
+        await pilot.press("space")
+        await pilot.pause()
+        rent = next(n for n in app.notes.all() if n["title"] == "Pay rent")
+        assert rent["content"] == "- [x] transfer"
+
+
+# ── deep research ──────────────────────────────────────────────────────
+
+def test_parse_queries_json_or_lines():
+    from odysseus_tui.research import parse_queries
+
+    assert parse_queries('Sure:\n["a b", "c", "a b"]', 5) == ["a b", "c"]
+    assert parse_queries("1. first query\n- second\n\n", 5) == ["first query", "second"]
+    assert parse_queries("[]", 3) == []
+    assert parse_queries("Nothing else to search: []", 3) == []
+
+
+async def test_run_research_rounds_sources_and_citations(tmp_path):
+    from odysseus_tui.research import ResearchLibrary, run_research
+
+    prompts, statuses = [], []
+
+    async def complete(prompt, system):
+        prompts.append((system[:20], prompt))
+        if "search queries" in prompt and "Notes so far" not in prompt:
+            return '["q1", "q2"]'
+        if "Notes so far" in prompt:
+            return '["q3"]'
+        if "Source:" in prompt:
+            return "NONE" if "spam.example" in prompt else "- a fact"
+        return "# Report\n\nAnswer [1][2]."
+
+    async def search(q):
+        return {"q1": [{"url": "https://a.example/1", "title": "A1"}, {"url": "https://spam.example/x", "title": "S"}],
+                "q2": [{"url": "https://a.example/1", "title": "dup"}, {"url": "https://b.example/2", "title": "B"}],
+                "q3": [{"url": "https://c.example/3", "title": "C", "description": "snippet only"}]}[q]
+
+    async def fetch(url):
+        if "c.example" in url:
+            raise RuntimeError("blocked")  # falls back to the search snippet
+        return url, url.split("/")[2], f"text of {url}"
+
+    report, sources = await run_research("Which is best?", 2, complete, search, fetch, statuses.append)
+    assert [s["url"] for s in sources] == ["https://a.example/1", "https://b.example/2", "https://c.example/3"]
+    assert report.startswith("# Report") and "## Sources" in report
+    assert "1. [a.example](https://a.example/1)" in report and "3. [C](https://c.example/3)" in report
+    assert statuses[0] == "planning searches" and any("round 2/2" in s for s in statuses)
+    assert statuses[-1] == "writing the report from 3 sources"
+
+    lib = ResearchLibrary(tmp_path / "research")
+    path = lib.save("Which is best?", report, "m")
+    assert lib.list() == [path]
+    assert lib.read(path.stem)[1] == report
+
+
+def test_chat_totals_include_tool_internal_requests():
+    from odysseus_tui.usage import chat_totals
+
+    totals = chat_totals([
+        {"role": "assistant", "usage": {"input": 1000, "output": 50}, "cost": 1.0},
+        {"role": "tool", "name": "research", "usage": {"input": 20000, "output": 3000}, "requests": 9, "cost": 20.0},
+        {"role": "assistant", "usage": {"input": 4000, "output": 600}, "cost": 3.0},
+    ])
+    assert totals == {"requests": 11, "input": 25000, "output": 3650, "cost": 24.0, "context": 4600}
+
+
+# ── workspace: files and git ───────────────────────────────────────────
+
+@pytest.fixture
+def repo(tmp_path):
+    import subprocess
+
+    root = tmp_path / "proj"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def hello():\n    return 'TODO: greet'\n")
+    (root / "README.md").write_text("# Proj\n")
+    (root / ".env").write_text("API_KEY=TODO-secret\n")
+    (root / "keys").mkdir()
+    (root / "keys" / "server.pem").write_text("TODO private\n")
+    run = lambda *a: subprocess.run(["git", "-C", str(root), *a], check=True, capture_output=True)
+    run("init", "-q", "-b", "main")
+    run("config", "user.email", "t@example.com")
+    run("config", "user.name", "Tester")
+    run("add", "README.md", "src")
+    run("commit", "-qm", "initial")
+    return root
+
+
+def _ws_tools(root):
+    from odysseus_tui.tools.workspace import Workspace, workspace_tools
+
+    return {t.name: t for t in workspace_tools(Workspace(root))}
+
+
+async def test_file_tools_read_list_search_and_hide_secrets(repo):
+    from odysseus_tui.tools import ToolError
+
+    tools = _ws_tools(repo)
+    listing = await tools["list_files"].run({})
+    assert "src/" in listing and "README.md" in listing and ".env" not in listing
+    assert "    1  def hello():" in await tools["read_file"].run({"path": "src/app.py"})
+    hits = await tools["search_files"].run({"pattern": "TODO"})
+    assert "src/app.py:2:" in hits and ".env" not in hits and "server.pem" not in hits
+    assert await tools["find_files"].run({"pattern": "*.py"}) == "src/app.py"
+    for bad in (".env", "keys/server.pem", "../outside.txt", "/etc/hosts"):
+        with pytest.raises(ToolError):
+            await tools["read_file"].run({"path": bad})
+
+
+async def test_git_read_tools(repo):
+    from odysseus_tui.tools import ToolError
+
+    (repo / "src" / "app.py").write_text("def hello():\n    return 'hi'\n")
+    tools = _ws_tools(repo)
+    status = await tools["git_status"].run({})
+    assert "M src/app.py" in status and "No upstream branch" in status
+    assert "-    return 'TODO: greet'" in await tools["git_diff"].run({})
+    log = await tools["git_log"].run({"count": 5})
+    assert "Tester" in log and "initial" in log
+    assert "initial" in await tools["git_show"].run({"stat": True})
+    for bad in ("--output=/tmp/x", "HEAD; rm -rf /", "-p"):
+        with pytest.raises(ToolError, match="invalid"):
+            await tools["git_log"].run({"range": bad})
+
+
+async def test_git_add_commit_with_confirmation_text(repo):
+    import subprocess
+
+    from odysseus_tui.tools import ToolError
+
+    tools = _ws_tools(repo)
+    with pytest.raises(ToolError, match="nothing is staged"):
+        await tools["git_commit"].run({"message": "empty"})
+    (repo / "NOTES.md").write_text("notes\n")
+    assert tools["git_add"].confirm({"paths": ["NOTES.md"]}).endswith("  NOTES.md")
+    assert "NOTES.md" in await tools["git_add"].run({"paths": ["NOTES.md"]})
+    preview = tools["git_commit"].confirm({"message": "docs: add notes"})
+    assert "docs: add notes" in preview and "NOTES.md" in preview
+    assert "Committed" in await tools["git_commit"].run({"message": "docs: add notes"})
+    head = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%s"], capture_output=True, text=True).stdout
+    assert head.strip() == "docs: add notes"
+    with pytest.raises(ToolError, match="secret"):
+        await tools["git_add"].run({"paths": [".env"]})
+    for t in ("git_add", "git_commit", "git_switch", "git_stash"):
+        assert tools[t].confirm is not None
+    assert not any(n.startswith("git_push") or n.startswith("git_pull") for n in tools)
+
+
+def test_workspace_refuses_home_and_non_git_has_no_git_tools(tmp_path):
+    from pathlib import Path
+
+    from odysseus_tui.tools.workspace import usable_workspace
+
+    assert not usable_workspace(Path.home()) and not usable_workspace(Path("/"))
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    names = set(_ws_tools(plain))
+    assert names == {"list_files", "read_file", "find_files", "search_files"}
+
+
+async def test_untitled_notes_get_a_useful_title(tmp_path):
+    from odysseus_tui.notes import NotesStore
+    from odysseus_tui.tools.notes import notes_tools
+
+    store = NotesStore(tmp_path / "n.json")
+    manage, _ = notes_tools(store)
+    await manage.run({"action": "add", "label": "shopping", "content": "- [ ] Rice"})
+    await manage.run({"action": "add", "content": "## Trip to Bali\nflights"})
+    await manage.run({"action": "add", "checklist_items": [{"text": "call mum"}]})
+    assert [n["title"] for n in store.all()] == ["Shopping", "Trip to Bali", "call mum"]

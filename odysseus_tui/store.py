@@ -17,6 +17,7 @@ class Session:
     updated: float = field(default_factory=time.time)
     endpoint: str = ""
     model: str = ""
+    preset: str = ""
     messages: list[dict] = field(default_factory=list)
 
     def history(self) -> list[dict]:

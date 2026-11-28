@@ -19,10 +19,17 @@ from textual.widgets.option_list import Option
 from . import __version__, providers
 from .config import Config, ConfigError, Endpoint, config_path, data_dir, load_config
 from .launcher import LocalServers
+from .memory import MemoryStore
+from .notes import NotesStore
+from .research import ResearchLibrary
+from .tools.workspace import Workspace, usable_workspace
 from .usage import chat_totals, context_window, fmt_rp, fmt_tokens, helipod_cost, is_helipod, usage_bar
 from .store import Session, Store
 from .tools import Tool, ToolError, build_tools, validate_args
-from .widgets import Approve, AssistantMessage, ChatInput, Confirm, ModelPicker, TextPrompt, ToolCallView, UserMessage
+from .widgets import (
+    Approve, AssistantMessage, ChatInput, Confirm, MemoryViewer, ModelPicker, NotesScreen, PresetPicker, TextPrompt,
+    ToolCallView, UserMessage,
+)
 
 MAX_TOOL_ROUNDS = 12
 
@@ -65,6 +72,9 @@ class OdysseusTUI(App):
         Binding("ctrl+g", "copy_last", "Copy reply"),
         Binding("ctrl+t", "toggle_tools", "Tools"),
         Binding("f2", "rename_chat", "Rename"),
+        Binding("f3", "pick_preset", "Preset"),
+        Binding("f4", "show_memory", "Memory"),
+        Binding("f5", "show_notes", "Notes"),
         Binding("escape", "stop", "Stop", show=False),
     ]
 
@@ -79,6 +89,13 @@ class OdysseusTUI(App):
         self.http = http
         self.tools: dict[str, Tool] = {}
         self.servers = LocalServers(store.root / "logs")
+        self.memory = MemoryStore(store.root / "memory.json") if config.memory else None
+        self.notes = NotesStore(store.root / "notes.json")
+        self.research_library = ResearchLibrary(store.root / "research")
+        self._tool_usage: list[dict] | None = None  # model usage by the running tool (research)
+        self._tool_status = lambda text: None
+        root = Path(config.workspace).expanduser() if config.workspace else Path.cwd()
+        self.workspace = Workspace(root) if usable_workspace(root) else None
         self.tools_on = config.tools
         self.no_tool_models: set[tuple[str, str]] = set()
 
@@ -97,7 +114,9 @@ class OdysseusTUI(App):
 
     async def on_mount(self) -> None:
         self.http = self.http or httpx.AsyncClient()
-        self.tools = build_tools(self.config, self.http)
+        self.tools = build_tools(self.config, self.http, memory=self.memory, notes=self.notes, research=dict(
+            library=self.research_library, complete=self.complete, status=lambda t: self._tool_status(t),
+            model_name=lambda: self.model[1] if self.model else ""), workspace=self.workspace)
         self.sessions = self.store.list()
         state = self.store.load_state()
         if self.config.default_model and "/" in self.config.default_model:
@@ -111,6 +130,8 @@ class OdysseusTUI(App):
         self.query_one(ChatInput).focus()
         for warning in self.config.warnings:
             self.notify(warning, severity="warning", timeout=10)
+        self.check_reminders()
+        self.set_interval(30, self.check_reminders)
         self.startup_detect()
 
     async def on_unmount(self) -> None:
@@ -166,7 +187,8 @@ class OdysseusTUI(App):
     def update_title(self) -> None:
         tools = "  ·  tools " + ("on" if self.tools_on else "off") if self.tools else ""
         model = f"{self.model[1]} · {self.model[0]}" if self.model else "no model — Ctrl+O to choose"
-        self.sub_title = model + tools
+        preset = f"  ·  preset {self.session.preset}" if self.session.preset else ""
+        self.sub_title = model + preset + tools
 
     # ── sessions ──────────────────────────────────────────────────────
 
@@ -220,7 +242,7 @@ class OdysseusTUI(App):
         lines.append(f"Configured models: {', '.join(cloud) if cloud else 'none (add [[models]] to the config)'}")
         lines.append(f"Tools: {self.tools_summary()}")
         lines.append(f"Config: {config_path()}")
-        lines += ["", "Ctrl+O model  ·  Ctrl+N new chat  ·  Ctrl+B chats  ·  Ctrl+T tools  ·  Esc stop  ·  Ctrl+R retry  ·  Ctrl+Q quit"]
+        lines += ["", "Ctrl+O model  ·  Ctrl+N new chat  ·  Ctrl+B chats  ·  Ctrl+T tools  ·  F3 preset  ·  F4 memory  ·  F5 notes  ·  Esc stop  ·  Ctrl+R retry  ·  Ctrl+Q quit"]
         if existing:
             existing.first(Static).update("\n".join(lines))
         else:
@@ -286,21 +308,49 @@ class OdysseusTUI(App):
     def tools_summary(self) -> str:
         if not self.tools:
             return "none"
-        parts = ["calculator"]
+        parts = ["calculator"] + (["memory"] if "manage_memory" in self.tools else []) + ["notes"]
         if "web_search" in self.tools:
             parts.append("web search (Brave)")
+        if "research" in self.tools:
+            parts.append("deep research")
         parts.append("web fetch")
         if self.config.email:
             parts.append("email (" + ", ".join(a.name for a in self.config.email) + ")")
+        if self.workspace is not None:
+            parts.append(f"files{' + git' if self.workspace.git_root else ''} in {self.workspace.root}")
         return ", ".join(parts) + ("" if self.tools_on else "  [off — Ctrl+T]")
 
+    def preset(self):
+        return next((p for p in self.config.presets if p.name == self.session.preset), None)
+
     def system_prompt(self, with_tools: bool) -> str:
-        parts = [self.config.system_prompt] if self.config.system_prompt else []
+        preset = self.preset()
+        base = preset.system_prompt if preset else self.config.system_prompt
+        parts = [base] if base else []
+        if self.memory is not None:
+            can_edit = with_tools and "manage_memory" in self.tools
+            remembered = self.memory.prompt_block(with_ids=can_edit)
+            if remembered:
+                parts.append("What you remember about the user from earlier chats"
+                             + (" (update with manage_memory)" if can_edit else "") + ":\n" + remembered)
+            elif can_edit:
+                parts.append("You have a long-term memory (manage_memory). Save lasting facts the user shares "
+                             "about themselves; never save secrets.")
         if with_tools:
-            parts.append(f"Today is {time.strftime('%A, %Y-%m-%d')}.")
+            offset = time.strftime("%z")
+            parts.append(f"Today is {time.strftime('%A, %Y-%m-%d')}; the user's local time is about "
+                         f"{time.strftime('%H:%M')} (UTC{offset[:3]}:{offset[3:]}).")
             parts.append("Use the calculate tool for any arithmetic rather than doing it in your head.")
             if "web_search" in self.tools:
                 parts.append("Use web_search for current or uncertain facts and cite the URLs you rely on.")
+            if self.workspace is not None:
+                ws = self.workspace
+                parts.append(f"The user's workspace is {ws.root}" + (" (a git repository)" if ws.git_root else "")
+                             + ". File tools are confined to it. Read before you answer questions about the code; "
+                             "git_add, git_commit, git_switch and git_stash need the user's approval, and there is no push.")
+            if "research" in self.tools:
+                parts.append("When the user asks you to research something or wants a thorough, sourced answer, "
+                             "use the research tool rather than many web_search calls.")
             if self.config.email:
                 parts.append(
                     "You can read and manage the user's email. Save replies with draft_email unless the user "
@@ -422,13 +472,24 @@ class OdysseusTUI(App):
                 if session is self.session:
                     await chat.mount(view)
                     chat.anchor()
-                result, is_error = await self.run_tool(call)
+                self._tool_usage, self._tool_status = [], view.progress
+                try:
+                    result, is_error = await self.run_tool(call)
+                finally:
+                    used, self._tool_usage, self._tool_status = self._tool_usage, None, lambda text: None
                 view.finish(result, is_error)
                 pending.pop(0)
-                session.messages.append({
+                message = {
                     "role": "tool", "tool_call_id": call["id"], "name": call["name"],
                     "arguments": call["arguments"], "content": result, "is_error": is_error,
-                })
+                }
+                if used:  # model calls made inside the tool count towards the chat's usage
+                    message["usage"] = {k: sum(u.get(k) or 0 for u in used) for k in ("input", "output", "cached")}
+                    message["requests"] = len(used)
+                    costs = [u["cost"] for u in used if u.get("cost") is not None]
+                    if costs:
+                        message["cost"] = sum(costs)
+                session.messages.append(message)
                 if session is self.session:
                     self.persist()
                 else:
@@ -462,6 +523,28 @@ class OdysseusTUI(App):
         except Exception as e:  # a tool bug must not take down the app; the model sees the failure
             self.log.error(f"tool {tool.name} crashed: {e!r}")
             return f"Error: {type(e).__name__}: {e}", True
+
+    async def complete(self, prompt: str, system: str = "") -> str:
+        """One tool-free request to the chat's current model (used by research)."""
+        if self.model is None:
+            raise ToolError("no model selected")
+        ep_name, model = self.model
+        ep = self.endpoints.get(ep_name)
+        if ep is None:
+            raise ToolError(f"endpoint {ep_name!r} is not available")
+        if ep.launch:
+            await self.servers.ensure(ep, self.http, self._tool_status)
+        text, usage = [], {}
+        async for d in providers.stream_chat(self.http, ep, model, [{"role": "user", "content": prompt}], system,
+                                             self.config.max_tokens):
+            if d.kind == "text":
+                text.append(d.text)
+            elif d.kind == "usage":
+                usage.update({k: v for k, v in d.data.items() if v is not None})
+        if self._tool_usage is not None:
+            usage["cost"] = helipod_cost(model, usage) if is_helipod(ep) else None
+            self._tool_usage.append(usage)
+        return "".join(text)
 
     def action_stop(self) -> None:
         if self.is_generating():
@@ -504,6 +587,42 @@ class OdysseusTUI(App):
         self.tools_on = not self.tools_on
         self.update_title()
         self.notify(f"Tools {'on' if self.tools_on else 'off'}.")
+
+    def action_pick_preset(self) -> None:
+        def chosen(name: str | None) -> None:
+            if name is None:
+                return
+            self.session.preset = name
+            preset = self.preset()
+            if preset and preset.model:
+                self.set_model(tuple(preset.model.split("/", 1)))
+            if preset and preset.tools is not None and self.tools:
+                self.tools_on = preset.tools
+            self.update_title()
+            self.persist()
+            self.notify(f"Preset: {name}" if name else "No preset")
+            self.query_one(ChatInput).focus()
+
+        if not self.config.presets:
+            self.notify("No presets yet — add [[presets]] to config.toml.")
+            return
+        self.push_screen(PresetPicker(self.config.presets, self.session.preset), chosen)
+
+    def check_reminders(self) -> None:
+        for note in self.notes.due_reminders():
+            self.notes.mark_reminded(note["id"])
+            self.bell()
+            self.notify(f"{note['title']}  (due {note['due_date'].replace('T', ' ')}) — F5 to open notes",
+                        title="⏰ Reminder", severity="warning", timeout=60)
+
+    def action_show_notes(self) -> None:
+        self.push_screen(NotesScreen(self.notes))
+
+    def action_show_memory(self) -> None:
+        if self.memory is None:
+            self.notify("Memory is off (memory = false in config.toml).")
+            return
+        self.push_screen(MemoryViewer(self.memory))
 
     def action_toggle_sidebar(self) -> None:
         sidebar = self.query_one("#sidebar")

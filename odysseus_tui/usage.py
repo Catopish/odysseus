@@ -67,13 +67,14 @@ def chat_totals(messages: list[dict]) -> dict:
     latest request (prompt + reply) — roughly what the next message resends."""
     totals = {"requests": 0, "input": 0, "output": 0, "cost": None, "context": 0}
     for m in messages:
-        usage = m.get("usage") if m.get("role") == "assistant" else None
+        usage = m.get("usage")
         if not usage:
             continue
-        totals["requests"] += 1
+        totals["requests"] += m.get("requests", 1)
         totals["input"] += usage.get("input") or 0
         totals["output"] += usage.get("output") or 0
-        totals["context"] = (usage.get("input") or 0) + (usage.get("output") or 0)
+        if m.get("role") == "assistant":  # tool-internal calls (research) don't grow the chat itself
+            totals["context"] = (usage.get("input") or 0) + (usage.get("output") or 0)
         if m.get("cost") is not None:
             totals["cost"] = (totals["cost"] or 0) + m["cost"]
     return totals

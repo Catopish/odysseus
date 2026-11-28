@@ -43,6 +43,18 @@ anthropic) and url to override the preset, and max_tokens to cap output
 launched llama.cpp servers and known for Helipod models). The older [[endpoints]] section
 (name, kind, url, api_key(_env), models = [...]) still works.
 
+Presets — saved system prompts, chosen per chat with F3. A preset can also
+pick a model and turn tools on or off:
+
+    [[presets]]
+    name = "translator"
+    system_prompt = "Translate everything the user writes between English and Indonesian."
+    model = "helipod/qwen3.7-flash"       # optional, "<endpoint name>/<model>"
+    tools = false                         # optional
+
+memory = true                             # remember facts about you across chats (F4 to view)
+workspace = "~/coding/odysseus"           # folder for file and git tools (default: where you start the TUI)
+
 Secrets can live in a .env file next to this config (KEY=VALUE lines, e.g.
 GMAIL_APP_PASSWORD=...); variables already exported in the shell take priority.
 
@@ -143,6 +155,14 @@ class EmailAccount:
 
 
 @dataclass
+class Preset:
+    name: str
+    system_prompt: str
+    model: str = ""
+    tools: bool | None = None
+
+
+@dataclass
 class Config:
     endpoints: list[Endpoint] = field(default_factory=list)
     system_prompt: str = ""
@@ -153,6 +173,9 @@ class Config:
     tools: bool = True
     brave_api_key: str = ""
     email: list[EmailAccount] = field(default_factory=list)
+    presets: list[Preset] = field(default_factory=list)
+    memory: bool = True
+    workspace: str = ""
     warnings: list[str] = field(default_factory=list)
 
 
@@ -338,8 +361,23 @@ def load_config(path: Path | None = None) -> Config:
         except MissingPassword as w:
             warnings.append(str(w))
 
+    presets = []
+    for i, p in enumerate(raw.get("presets") or []):
+        name = str(p.get("name") or "").strip()
+        if not name or not p.get("system_prompt"):
+            raise ConfigError(f"presets[{i}] needs a name and a system_prompt")
+        model = str(p.get("model") or "")
+        if model and "/" not in model:
+            raise ConfigError(f"preset {name!r}: model must look like \"<endpoint name>/<model>\"")
+        presets.append(Preset(name, str(p["system_prompt"]), model, p["tools"] if isinstance(p.get("tools"), bool) else None))
+    if len({p.name for p in presets}) != len(presets):
+        raise ConfigError("preset names must be unique")
+
     return Config(
         endpoints=endpoints,
+        presets=presets,
+        memory=bool(raw.get("memory", True)),
+        workspace=str(raw.get("workspace") or ""),
         system_prompt=str(raw.get("system_prompt") or ""),
         default_model=str(raw.get("default_model") or ""),
         auto_detect=bool(raw.get("auto_detect", True)),

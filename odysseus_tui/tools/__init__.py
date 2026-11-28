@@ -77,12 +77,26 @@ def clip(text: str, limit: int = MAX_RESULT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + f"\n\n[truncated — {len(text) - limit} more characters]"
 
 
-def build_tools(config: Config, http: httpx.AsyncClient) -> dict[str, Tool]:
+def build_tools(config: Config, http: httpx.AsyncClient, memory=None, notes=None, research=None,
+                workspace=None) -> dict[str, Tool]:
+    """`research`, when given, is a dict of research_tools' library/complete/status/model_name hooks."""
     from .calc import calc_tools
     from .email import email_tools
+    from .memory import memory_tools
+    from .notes import notes_tools
+    from .research import research_tools
     from .web import web_tools
+    from .workspace import workspace_tools
 
     tools = calc_tools() + web_tools(http, config.brave_api_key)
+    if memory is not None:
+        tools += memory_tools(memory)
+    if notes is not None:
+        tools += notes_tools(notes)
+    if research is not None and config.brave_api_key:
+        tools += research_tools(http, config.brave_api_key, **research)
     if config.email:
         tools += email_tools(config.email)
+    if workspace is not None:
+        tools += workspace_tools(workspace)
     return {t.name: t for t in tools}

@@ -99,47 +99,54 @@ async def _check_public(url: str) -> None:
             raise ToolError(f"{parsed.hostname} is a private or local address; not fetching it")
 
 
+async def brave_search(http: httpx.AsyncClient, brave_key: str, query: str, count: int = 8,
+                       freshness: str = "") -> dict:
+    """Raw Brave Search response for one query."""
+    params_ = {"q": query, "count": max(1, min(count, 20))}
+    if freshness:
+        params_["freshness"] = FRESHNESS[freshness]
+    r = await http.get(BRAVE_URL, params=params_, timeout=20,
+                       headers={"Accept": "application/json", "X-Subscription-Token": brave_key})
+    if r.status_code in (401, 403):
+        raise ToolError("Brave rejected the API key")
+    if r.status_code == 429:
+        raise ToolError("Brave rate limit reached; wait a moment before searching again")
+    if r.status_code >= 400:
+        raise ToolError(f"Brave search failed: HTTP {r.status_code}")
+    return r.json()
+
+
+async def fetch_page(http: httpx.AsyncClient, url: str, limit: int, check_url=_check_public) -> tuple[str, str, str]:
+    """(final url, title, readable text) for an HTML or text page, following safe redirects."""
+    for _ in range(6):
+        await check_url(url)
+        r = await http.get(url, headers={"User-Agent": USER_AGENT}, timeout=25, follow_redirects=False)
+        if r.is_redirect and r.headers.get("location"):
+            url = urljoin(url, r.headers["location"])
+            continue
+        break
+    else:
+        raise ToolError("too many redirects")
+    if r.status_code >= 400:
+        raise ToolError(f"HTTP {r.status_code} fetching {url}")
+    ctype = r.headers.get("content-type", "").lower()
+    if "html" in ctype or (not ctype and r.text.lstrip().startswith("<")):
+        title, text = html_to_text(r.text)
+        return url, title, clip(text, limit)
+    if ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
+        return url, "", clip(r.text, limit)
+    raise ToolError(f"cannot read {ctype or 'this content type'} (only HTML and text)")
+
+
 def web_tools(http: httpx.AsyncClient, brave_key: str, check_url=_check_public) -> list[Tool]:
     async def web_search(args: dict) -> str:
-        query = {"q": args["query"], "count": max(1, min(int(args.get("count") or 8), 20))}
-        if args.get("freshness"):
-            query["freshness"] = FRESHNESS[args["freshness"]]
-        r = await http.get(
-            BRAVE_URL,
-            params=query,
-            headers={"Accept": "application/json", "X-Subscription-Token": brave_key},
-            timeout=20,
-        )
-        if r.status_code in (401, 403):
-            raise ToolError("Brave rejected the API key")
-        if r.status_code == 429:
-            raise ToolError("Brave rate limit reached; wait a moment before searching again")
-        if r.status_code >= 400:
-            raise ToolError(f"Brave search failed: HTTP {r.status_code}")
-        return format_brave(r.json())
+        return format_brave(await brave_search(http, brave_key, args["query"], int(args.get("count") or 8),
+                                               args.get("freshness") or ""))
 
     async def web_fetch(args: dict) -> str:
-        url = args["url"]
         limit = max(1000, min(int(args.get("max_chars") or 12000), 40000))
-        for _ in range(6):
-            await check_url(url)
-            r = await http.get(url, headers={"User-Agent": USER_AGENT}, timeout=25, follow_redirects=False)
-            if r.is_redirect and r.headers.get("location"):
-                url = urljoin(url, r.headers["location"])
-                continue
-            break
-        else:
-            raise ToolError("too many redirects")
-        if r.status_code >= 400:
-            raise ToolError(f"HTTP {r.status_code} fetching {url}")
-        ctype = r.headers.get("content-type", "").lower()
-        if "html" in ctype or (not ctype and r.text.lstrip().startswith("<")):
-            title, text = html_to_text(r.text)
-            header = f"# {title}\n{url}\n\n" if title else f"{url}\n\n"
-            return clip(header + text, limit)
-        if ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
-            return clip(f"{url}\n\n{r.text}", limit)
-        raise ToolError(f"cannot read {ctype or 'this content type'} (only HTML and text)")
+        url, title, text = await fetch_page(http, args["url"], limit, check_url)
+        return (f"# {title}\n{url}\n\n" if title else f"{url}\n\n") + text
 
     tools = [
         Tool(

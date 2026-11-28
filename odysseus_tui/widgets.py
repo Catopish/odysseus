@@ -114,6 +114,9 @@ class ToolCallView(Collapsible):
         mark = "…" if running else ("✗" if is_error else "✓")
         return f"{mark} {self.call_name}({_short_args(self.call_args)})"
 
+    def progress(self, text: str) -> None:
+        self.title = f"… {self.call_name} — {text}"
+
     def finish(self, result: str, is_error: bool) -> None:
         self.title = self._title_text(False, is_error)
         self.result.update(Text(result))
@@ -256,3 +259,231 @@ class Confirm(ModalScreen[bool]):
         with Vertical(classes="dialog small"):
             yield Label(self.question, classes="dialog-title")
             yield Label("[b]y[/b] yes   [b]n[/b] no", classes="hint")
+
+
+class PresetPicker(ModalScreen[str | None]):
+    """Choose this chat's preset; returns its name, "" for none, None if cancelled."""
+
+    BINDINGS = [Binding("escape", "dismiss(None)", "Close")]
+
+    def __init__(self, presets: list, current: str) -> None:
+        super().__init__()
+        self.presets = presets
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label("Preset for this chat", classes="dialog-title")
+            yield OptionList(id="preset-list")
+            yield Static("Enter select  ·  Esc close  ·  presets live in config.toml as [[presets]]", classes="hint")
+
+    def on_mount(self) -> None:
+        options = self.query_one(OptionList)
+        options.add_option(Option(Text("(no preset)", style="italic"), id=""))
+        for p in self.presets:
+            first_line = p.system_prompt.strip().splitlines()[0][:70]
+            extras = "  ".join(x for x in (p.model and f"model {p.model}", p.tools is not None and f"tools {'on' if p.tools else 'off'}") if x)
+            options.add_option(Option(Text.assemble((p.name, "bold"), ("  " + first_line, "dim"), ("  " + extras if extras else "", "italic dim")), id=p.name))
+        ids = [""] + [p.name for p in self.presets]
+        options.highlighted = ids.index(self.current) if self.current in ids else 0
+        options.focus()
+
+    @on(OptionList.OptionSelected, "#preset-list")
+    def chosen(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+
+class MemoryViewer(ModalScreen[None]):
+    """Browse what the model remembers about you; d deletes the highlighted memory."""
+
+    BINDINGS = [Binding("escape", "dismiss(None)", "Close"), Binding("d,delete", "delete", "Delete")]
+
+    def __init__(self, store) -> None:
+        super().__init__()
+        self.store = store
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label("Memory — what the model remembers across chats", classes="dialog-title")
+            yield OptionList(id="memory-list")
+            yield Static("", id="memory-status", classes="hint")
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+        self.query_one(OptionList).focus()
+
+    def refresh_list(self) -> None:
+        options = self.query_one(OptionList)
+        index = options.highlighted or 0
+        options.clear_options()
+        items = self.store.all()
+        for m in items:
+            options.add_option(Option(Text.assemble((f"({m.get('category', 'fact')}) ", "dim"), m["text"]), id=m["id"]))
+        if items:
+            options.highlighted = min(index, len(items) - 1)
+        self.query_one("#memory-status", Static).update(
+            f"{len(items)} memor{'y' if len(items) == 1 else 'ies'}  ·  d delete  ·  Esc close" if items
+            else "Nothing remembered yet. Tell the model something about yourself and it can save it.")
+
+    def action_delete(self) -> None:
+        options = self.query_one(OptionList)
+        if options.highlighted is not None and options.option_count:
+            self.store.delete(options.get_option_at_index(options.highlighted).id)
+            self.refresh_list()
+
+
+class NoteEditor(ModalScreen[tuple[str, str] | None]):
+    """Edit a note's title and Markdown body; Ctrl+S saves."""
+
+    BINDINGS = [Binding("ctrl+s", "save", "Save"), Binding("escape", "dismiss(None)", "Cancel")]
+
+    def __init__(self, title: str = "", content: str = "") -> None:
+        super().__init__()
+        self.note_title = title
+        self.content = content
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog editor"):
+            yield Label("Note", classes="dialog-title")
+            yield Input(value=self.note_title, placeholder="Title", id="note-title")
+            yield TextArea(self.content, id="note-body", soft_wrap=True, tab_behavior="indent")
+            yield Static("Ctrl+S save  ·  Esc cancel  ·  to-dos: '- [ ] item'", classes="hint")
+
+    def action_save(self) -> None:
+        self.dismiss((self.query_one("#note-title", Input).value, self.query_one("#note-body", TextArea).text))
+
+
+class NotesScreen(ModalScreen[None]):
+    """Browse and edit notes. Shares the store with the manage_notes tool."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss(None)", "Close"),
+        Binding("n", "new", "New"),
+        Binding("e,enter", "edit", "Edit"),
+        Binding("space", "toggle_first", "Check next to-do"),
+        Binding("p", "pin", "Pin"),
+        Binding("x", "archive", "Archive"),
+        Binding("a", "show_archived", "Archived"),
+        Binding("d,delete", "delete", "Delete"),
+    ]
+
+    def __init__(self, store) -> None:
+        super().__init__()
+        self.store = store
+        self.archived = False
+
+    def compose(self) -> ComposeResult:
+        from textual.containers import Horizontal
+
+        with Vertical(classes="dialog notes"):
+            yield Label("Notes", classes="dialog-title", id="notes-title")
+            with Horizontal(id="notes-body"):
+                yield OptionList(id="note-list")
+                with VerticalScroll(id="note-view-box"):
+                    yield Markdown("", id="note-view")
+            yield Static("n new · e edit · space check next to-do · p pin · x archive · a show archived · d delete · Esc close",
+                         classes="hint")
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+        self.query_one(OptionList).focus()
+
+    def current(self) -> dict | None:
+        options = self.query_one(OptionList)
+        if options.highlighted is None or not options.option_count:
+            return None
+        return self.store.find(options.get_option_at_index(options.highlighted).id)
+
+    def refresh_list(self, select: str | None = None) -> None:
+        from .notes import checklist
+
+        options = self.query_one(OptionList)
+        keep = select or (self.current() or {}).get("id")
+        options.clear_options()
+        notes = self.store.ordered(archived=self.archived)
+        for n in notes:
+            items = checklist(n["content"])
+            progress = f"  {sum(d for _, d, _ in items)}/{len(items)}" if items else ""
+            due = "  ⏰" if n.get("due_date") and not n.get("reminded") else ""
+            options.add_option(Option(Text.assemble(("📌 " if n.get("pinned") else "", ""), n["title"],
+                                                    (progress + due, "dim")), id=n["id"]))
+        ids = [n["id"] for n in notes]
+        if ids:
+            options.highlighted = ids.index(keep) if keep in ids else 0
+        self.query_one("#notes-title", Label).update(f"Notes{' — archived' if self.archived else ''} ({len(notes)})")
+        self.show_current()
+
+    def show_current(self) -> None:
+        note = self.current()
+        if note is None:
+            text = "_No notes yet — press **n** to write one, or ask the model to save one._"
+        else:
+            meta = " · ".join(x for x in (note.get("label"), note.get("due_date") and f"due {note['due_date'].replace('T', ' ')}") if x)
+            text = f"# {note['title']}\n\n" + (f"_{meta}_\n\n" if meta else "") + (note["content"] or "_(empty)_")
+        self.query_one("#note-view", Markdown).update(text)
+
+    @on(OptionList.OptionHighlighted, "#note-list")
+    def highlighted(self) -> None:
+        self.show_current()
+
+    @on(OptionList.OptionSelected, "#note-list")
+    def selected(self) -> None:
+        self.action_edit()
+
+    def action_new(self) -> None:
+        def saved(result):
+            if result:
+                note = self.store.add(result[0] or "Untitled", result[1])
+                self.refresh_list(select=note["id"])
+
+        self.app.push_screen(NoteEditor(), saved)
+
+    def action_edit(self) -> None:
+        note = self.current()
+        if note is None:
+            return self.action_new()
+
+        def saved(result):
+            if result:
+                self.store.update(note["id"], title=result[0] or "Untitled", content=result[1])
+                self.refresh_list(select=note["id"])
+
+        self.app.push_screen(NoteEditor(note["title"], note["content"]), saved)
+
+    def action_toggle_first(self) -> None:
+        from .notes import checklist
+
+        note = self.current()
+        if note:
+            open_items = [i for i, (_, done, _) in enumerate(checklist(note["content"])) if not done]
+            if open_items:
+                self.store.toggle_item(note["id"], open_items[0], True)
+                self.refresh_list(select=note["id"])
+
+    def action_pin(self) -> None:
+        note = self.current()
+        if note:
+            self.store.update(note["id"], pinned=not note.get("pinned"))
+            self.refresh_list(select=note["id"])
+
+    def action_archive(self) -> None:
+        note = self.current()
+        if note:
+            self.store.update(note["id"], archived=not note.get("archived"))
+            self.refresh_list()
+
+    def action_show_archived(self) -> None:
+        self.archived = not self.archived
+        self.refresh_list()
+
+    def action_delete(self) -> None:
+        note = self.current()
+        if note is None:
+            return
+
+        def confirmed(ok):
+            if ok:
+                self.store.delete(note["id"])
+                self.refresh_list()
+
+        self.app.push_screen(Confirm(f"Delete “{note['title']}”?"), confirmed)

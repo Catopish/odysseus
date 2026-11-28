@@ -66,7 +66,10 @@ class LocalServers:
 
     def _start(self, ep: Endpoint) -> subprocess.Popen:
         command = ep.launch.command.replace("{port}", str(ep.launch.port))
-        args = [os.path.expanduser(a) for a in shlex.split(command)]
+        try:
+            args = [os.path.expanduser(a) for a in shlex.split(command)]
+        except ValueError as e:  # e.g. an unbalanced quote in the config's command
+            raise ProviderError(f"{ep.name}: cannot parse command ({e}); check the quotes in its config entry") from e
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log = open(self.log_path(ep.name), "ab")
         log.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {command}\n".encode())
