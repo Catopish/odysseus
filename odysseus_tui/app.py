@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import sys
 import time
 from pathlib import Path
@@ -354,7 +355,8 @@ class OdysseusTUI(App):
             if self.config.email:
                 parts.append(
                     "You can read and manage the user's email. Save replies with draft_email unless the user "
-                    "explicitly asks to send; send_email and delete_email need the user's approval."
+                    "explicitly asks to send; send_email and delete_email need the user's approval. For more than "
+                    "one message, use a single bulk_email call (by uids or a filter), never one call per message."
                 )
         return "\n\n".join(parts)
 
@@ -512,11 +514,13 @@ class OdysseusTUI(App):
         problem = validate_args(tool.parameters, args)
         if problem:
             return f"Error: {problem}.", True
-        if tool.confirm:
-            approved = await self.push_screen_wait(Approve(f"Allow {tool.name}?", tool.confirm(args)))
-            if not approved:
-                return "The user declined this action.", True
         try:
+            if tool.confirm:
+                prompt = tool.confirm(args)
+                if inspect.isawaitable(prompt):
+                    prompt = await prompt
+                if prompt is not None and not await self.push_screen_wait(Approve(f"Allow {tool.name}?", prompt)):
+                    return "The user declined this action.", True
             return await tool.run(args), False
         except ToolError as e:
             return f"Error: {e}", True

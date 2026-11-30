@@ -1,4 +1,5 @@
 """odysseus-tui: provider stream parsing, local detection, config, sessions, and an app smoke test."""
+import asyncio
 import json
 
 import pytest
@@ -1269,3 +1270,124 @@ async def test_untitled_notes_get_a_useful_title(tmp_path):
     await manage.run({"action": "add", "content": "## Trip to Bali\nflights"})
     await manage.run({"action": "add", "checklist_items": [{"text": "call mum"}]})
     assert [n["title"] for n in store.all()] == ["Shopping", "Trip to Bali", "call mum"]
+
+
+# ── bulk email ─────────────────────────────────────────────────────────
+
+class _FakeImap:
+    """Records UID commands; SEARCH returns the uids it was built with."""
+
+    def __init__(self, uids, capabilities=("MOVE",), folders=None):
+        self.uids, self.capabilities, self.calls, self.expunged = uids, capabilities, [], False
+        self.folders = folders or [b'(\\HasNoChildren \\Trash) "/" "Trash"', b'(\\HasNoChildren \\Archive) "/" "Archive"']
+
+    def select(self, folder, readonly=True):
+        return "OK", [b"1"]
+
+    def list(self):
+        return "OK", self.folders
+
+    def uid(self, command, *args):
+        self.calls.append((command, args))
+        if command == "SEARCH":
+            return "OK", [b" ".join(u.encode() for u in self.uids) or None]
+        if command == "FETCH":
+            items = []
+            for u in args[0].split(b","):
+                items.append((b"1 (UID " + u + b" FLAGS () BODY[HEADER] {9}",
+                              b"From: x@y.com\r\nSubject: Promo " + u + b"\r\n\r\n"))
+            return "OK", items
+        return "OK", [b""]
+
+    def expunge(self):
+        self.expunged = True
+
+
+def _box(conn):
+    import contextlib
+
+    from odysseus_tui.config import EmailAccount
+    from odysseus_tui.tools.email import Mailbox
+
+    box = Mailbox(EmailAccount("gmail.com", "a@x.com", "i", "s", "pw"))
+    box.imap = lambda: contextlib.nullcontext(conn)
+    return box
+
+
+def test_bulk_mark_read_chunks_large_selections():
+    conn = _FakeImap([str(i) for i in range(1, 1201)])
+    out = _box(conn).bulk("INBOX", "mark_read", {"unread_only": True})
+    stores = [c for c in conn.calls if c[0] == "STORE"]
+    assert out == "Marked as read: 1200 messages in INBOX."
+    assert len(stores) == 3 and stores[0][1][1:] == ("+FLAGS", r"(\Seen)")
+    assert conn.calls[0] == ("SEARCH", (None, "UNSEEN"))
+
+
+def test_bulk_trash_moves_or_falls_back_to_copy():
+    conn = _FakeImap(["5", "6"])
+    assert _box(conn).bulk("INBOX", "trash", {"uids": ["5", 6]}) == "Moved to Trash: 2 messages in INBOX."
+    assert ("MOVE", (b"5,6", '"Trash"')) in conn.calls
+    old = _FakeImap(["5"], capabilities=())
+    _box(old).bulk("INBOX", "archive", {"uids": ["5"]})
+    assert [c[0] for c in old.calls] == ["COPY", "STORE"] and old.expunged
+
+
+def test_bulk_selection_rules_and_gmail_search():
+    from odysseus_tui.tools import ToolError
+
+    with pytest.raises(ToolError, match="give uids, a filter"):
+        _box(_FakeImap(["1"])).bulk("INBOX", "mark_read", {})
+    with pytest.raises(ToolError, match="only works on Gmail"):
+        _box(_FakeImap(["1"])).bulk("INBOX", "trash", {"gmail_search": "category:promotions"})
+    gmail = _FakeImap(["9"], capabilities=("MOVE", "X-GM-EXT-1"))
+    _box(gmail).bulk("INBOX", "trash", {"gmail_search": "category:promotions newer_than:30d"})
+    assert gmail.calls[0] == ("SEARCH", ("CHARSET", "UTF-8", "X-GM-RAW", '"category:promotions newer_than:30d"'))
+    assert _box(_FakeImap([])).bulk("INBOX", "trash", {"all": True}) == "No messages matched; nothing changed."
+    with pytest.raises(ToolError, match="uids must be numbers"):
+        _box(_FakeImap(["1"])).bulk("INBOX", "trash", {"uids": ["1; DELETE"]})
+
+
+def test_bulk_preview_and_confirm_only_for_destructive_actions(monkeypatch):
+    from odysseus_tui.config import EmailAccount
+    from odysseus_tui.tools.email import Mailbox, email_tools
+
+    conn = _FakeImap([str(i) for i in range(1, 21)])
+    preview = _box(conn).bulk_preview("INBOX", "trash", {"since": "2026-10-28"})
+    assert preview.startswith("Move to Trash 20 messages in gmail.com / INBOX:")
+    assert "Promo 20" in preview and "… and 12 more" in preview
+    assert ("SEARCH", (None, "SINCE", "28-Oct-2026")) in conn.calls
+
+    tool = {t.name: t for t in email_tools([EmailAccount("gmail.com", "a@x.com", "i", "s", "pw")])}["bulk_email"]
+    assert tool.confirm({"action": "mark_read", "all": True}) is None
+    import inspect
+    pending = tool.confirm({"action": "trash", "uids": ["1"]})
+    assert inspect.isawaitable(pending)
+    pending.close()  # not awaited here (no server)
+
+
+async def test_app_awaits_async_confirm_and_skips_none(tmp_path, monkeypatch):
+    from odysseus_tui.app import OdysseusTUI
+    from odysseus_tui.config import Config
+    from odysseus_tui.tools import Tool, params
+
+    monkeypatch.setenv("ODYSSEUS_TUI_CONFIG", str(tmp_path / "none.toml"))
+    app = OdysseusTUI(Config(auto_detect=False), Store(tmp_path / "d"), http=_client(lambda r: httpx.Response(404)))
+    ran, prompts = [], []
+
+    async def run(args):
+        ran.append(args["n"])
+        return "done"
+
+    async def preview(args):
+        return f"Trash {args['n']} messages?"
+
+    async def decline(screen):  # stands in for the Approve dialog
+        prompts.append(screen.details)
+        return False
+
+    app.push_screen_wait = decline
+    app.tools = {"quiet": Tool("quiet", "", params(["n"], n={"type": "integer"}), run, confirm=lambda a: None),
+                 "loud": Tool("loud", "", params(["n"], n={"type": "integer"}), run, confirm=preview)}
+    assert await app.run_tool({"name": "quiet", "arguments": {"n": 1}}) == ("done", False)
+    assert await app.run_tool({"name": "loud", "arguments": {"n": 2}}) == ("The user declined this action.", True)
+    assert prompts == ["Trash 2 messages?"] and ran == [1]

@@ -23,7 +23,8 @@ class Tool:
     description: str
     parameters: dict
     run: Callable[[dict], Awaitable[str]]
-    confirm: Callable[[dict], str] | None = None
+    # Text shown to the user for approval (may be awaitable); returning None skips the prompt.
+    confirm: Callable[[dict], "str | Awaitable[str] | None"] | None = None
 
     def schema(self) -> dict:
         return {"name": self.name, "description": self.description, "parameters": self.parameters}

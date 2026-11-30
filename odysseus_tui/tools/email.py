@@ -21,6 +21,9 @@ _LIST_LINE = re.compile(rb'\((?P<flags>[^)]*)\) (?P<delim>"[^"]*"|NIL) (?P<name>
 _FETCH_META = re.compile(rb"UID (\d+).*?FLAGS \(([^)]*)\)", re.S)
 SPECIAL_USE = {"drafts": rb"\Drafts", "sent": rb"\Sent", "archive": (rb"\Archive", rb"\All"), "trash": rb"\Trash"}
 # Used when the server doesn't flag its special folders (iCloud, Outlook, ...).
+BULK_CHUNK = 500
+MAX_BULK = 50_000
+
 FALLBACK_NAMES = {
     "drafts": ("Drafts",),
     "sent": ("Sent", "Sent Messages", "Sent Items", "Sent Mail"),
@@ -195,24 +198,88 @@ class Mailbox:
             uids = search_uids(*conn.uid("SEARCH", None, "UNSEEN" if unread_only else "ALL"))[-limit:][::-1]
             return self._headers(conn, uids)
 
-    def search(self, folder: str, limit: int, query: str, sender: str, since: str, unread_only: bool = False) -> str:
-        criteria: list[str] = ["UNSEEN"] if unread_only else []
-        if query:
-            criteria += ["TEXT", quote(query)]
-        if sender:
-            criteria += ["FROM", quote(sender)]
-        if since:
-            criteria += ["SINCE", _since(since)]
+    def _find(self, conn, sel: dict) -> list[bytes]:
+        """UIDs in the selected folder matching a selection: explicit uids, a Gmail search,
+        or IMAP criteria (query, sender, since, before, unread_only); all=true for everything."""
+        if sel.get("uids"):
+            uids = [str(u).strip() for u in sel["uids"]]
+            if not all(u.isdigit() for u in uids):
+                raise ToolError("uids must be numbers from list_emails or search_emails")
+            return [u.encode() for u in uids]
+        if sel.get("gmail_search"):
+            if "X-GM-EXT-1" not in conn.capabilities:
+                raise ToolError("gmail_search only works on Gmail accounts; use query/sender/since instead")
+            conn._encoding = "utf-8"
+            return search_uids(*conn.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW", quote(sel["gmail_search"])))
+        criteria: list[str] = ["UNSEEN"] if sel.get("unread_only") else []
+        if sel.get("query"):
+            criteria += ["TEXT", quote(sel["query"])]
+        if sel.get("sender"):
+            criteria += ["FROM", quote(sel["sender"])]
+        if sel.get("since"):
+            criteria += ["SINCE", _since(sel["since"])]
+        if sel.get("before"):
+            criteria += ["BEFORE", _since(sel["before"])]
         if not criteria:
+            if not sel.get("all"):
+                raise ToolError("give uids, a filter (query, sender, since, before, unread_only, gmail_search) or all=true")
+            criteria = ["ALL"]
+        text = (sel.get("query") or "") + (sel.get("sender") or "")
+        if text.isascii():
+            return search_uids(*conn.uid("SEARCH", None, *criteria))
+        conn._encoding = "utf-8"
+        return search_uids(*conn.uid("SEARCH", "CHARSET", "UTF-8", *criteria))
+
+    def search(self, folder: str, limit: int, query: str, sender: str, since: str, unread_only: bool = False) -> str:
+        if not (query or sender or since or unread_only):
             raise ToolError("give at least one of query, sender, since or unread_only")
         with self.imap() as conn:
             self._select(conn, folder)
-            ascii_only = all(c.isascii() for c in query + sender)
-            charset = None if ascii_only else "UTF-8"
-            if not ascii_only:
-                conn._encoding = "utf-8"
-            uids = search_uids(*conn.uid("SEARCH", charset, *criteria))[-limit:][::-1]
+            uids = self._find(conn, {"query": query, "sender": sender, "since": since,
+                                     "unread_only": unread_only})[-limit:][::-1]
             return self._headers(conn, uids)
+
+    def bulk_preview(self, folder: str, action: str, sel: dict) -> str:
+        """What a bulk action would touch: the count and the newest few messages."""
+        with self.imap() as conn:
+            self._select(conn, folder)
+            uids = self._find(conn, sel)
+            if not uids:
+                return f"No messages in {folder} match, so nothing will change."
+            sample = self._headers(conn, uids[-8:][::-1])
+        more = f"\n… and {len(uids) - 8} more" if len(uids) > 8 else ""
+        verb = {"trash": "move to Trash", "archive": "archive"}.get(action, action.replace("_", " "))
+        return f"{verb[0].upper()}{verb[1:]} {len(uids)} message{'s' * (len(uids) != 1)} in {self.account.name} / {folder}:\n\n{sample}{more}"
+
+    def bulk(self, folder: str, action: str, sel: dict) -> str:
+        with self.imap() as conn:
+            target = self.folder(conn, action) if action in ("archive", "trash") else None
+            self._select(conn, folder, readonly=False)
+            uids = self._find(conn, sel)
+            if not uids:
+                return "No messages matched; nothing changed."
+            if len(uids) > MAX_BULK:
+                raise ToolError(f"{len(uids)} messages match; narrow the filter (limit {MAX_BULK} per call)")
+            can_move = "MOVE" in conn.capabilities
+            for i in range(0, len(uids), BULK_CHUNK):
+                chunk = b",".join(uids[i:i + BULK_CHUNK])
+                if action in ("mark_read", "mark_unread"):
+                    typ, data = conn.uid("STORE", chunk, "+FLAGS" if action == "mark_read" else "-FLAGS", r"(\Seen)")
+                elif can_move:
+                    typ, data = conn.uid("MOVE", chunk, quote(target))
+                else:
+                    typ, data = conn.uid("COPY", chunk, quote(target))
+                    if typ == "OK":
+                        conn.uid("STORE", chunk, "+FLAGS", r"(\Deleted)")
+                if typ != "OK":
+                    done = f" ({i} of {len(uids)} were done before this)" if i else ""
+                    raise ToolError(f"{action} failed: {data}{done}")
+            if target and not can_move:
+                conn.expunge()
+        where = f" to {target}" if target else ""
+        label = {"mark_read": "Marked as read", "mark_unread": "Marked as unread", "archive": "Archived",
+                 "trash": "Moved"}[action]
+        return f"{label}{where}: {len(uids)} message{'s' * (len(uids) != 1)} in {folder}."
 
     def _fetch_message(self, conn, uid: str):
         typ, data = conn.uid("FETCH", uid, "(UID FLAGS BODY.PEEK[])")
@@ -333,6 +400,12 @@ def email_tools(accounts: list[EmailAccount]) -> list[Tool]:
         lines.append(f"Subject: {args.get('subject') or '(Re: original subject)'}")
         return "\n".join(lines) + "\n\n" + args.get("body", "")
 
+    def bulk_confirm(args: dict):
+        """Archive/trash: an async preview (count + sample) for approval. Read-state changes need none."""
+        if args.get("action") not in ("archive", "trash"):
+            return None
+        return asyncio.to_thread(box(args).bulk_preview, args.get("folder") or "INBOX", args["action"], args)
+
     compose_params = params(
         ["body"],
         to={"type": "string", "description": "Recipient address(es), comma separated. Optional when replying."},
@@ -373,13 +446,28 @@ def email_tools(accounts: list[EmailAccount]) -> list[Tool]:
         Tool("send_email", "Send an email (or a threaded reply) now. Only when the user explicitly asks to send; "
              "the user is shown the message and must approve it.",
              compose_params, run(lambda a: box(a).send(compose(a))), confirm=describe_send),
-        Tool("mark_email_read", "Mark an email read or unread.",
+        Tool("bulk_email", "Act on many emails in one call: mark_read, mark_unread, archive or trash. Select them "
+             "with uids, or a filter: query, sender, since/before (YYYY-MM-DD), unread_only, or gmail_search "
+             "(Gmail search syntax, e.g. 'category:promotions newer_than:30d'; Gmail accounts only). all=true "
+             "selects the whole folder. Always use this instead of repeating single-message tools. Archive and "
+             "trash show the user a preview and need approval.",
+             params(["action"], action={"type": "string", "enum": ["mark_read", "mark_unread", "archive", "trash"]},
+                    uids={"type": "array", "items": {"type": "string"}},
+                    query={"type": "string"}, sender={"type": "string"},
+                    since={"type": "string", "description": "On or after, YYYY-MM-DD"},
+                    before={"type": "string", "description": "Before, YYYY-MM-DD"},
+                    unread_only={"type": "boolean"}, gmail_search={"type": "string"},
+                    all={"type": "boolean", "description": "Every message in the folder"},
+                    folder=folder, account=account),
+             run(lambda a: box(a).bulk(a.get("folder") or "INBOX", a["action"], a)),
+             confirm=bulk_confirm),
+        Tool("mark_email_read", "Mark ONE email read or unread (use bulk_email for several).",
              params(["uid", "read"], uid=uid, read={"type": "boolean"}, folder=folder, account=account),
              run(lambda a: box(a).set_read(a.get("folder") or "INBOX", str(a["uid"]), bool(a["read"])))),
-        Tool("archive_email", "Move an email to the archive folder.",
+        Tool("archive_email", "Move ONE email to the archive folder (use bulk_email for several).",
              params(["uid"], uid=uid, folder=folder, account=account),
              run(lambda a: box(a).move(a.get("folder") or "INBOX", str(a["uid"]), "archive"))),
-        Tool("delete_email", "Move an email to Trash. The user must approve.",
+        Tool("delete_email", "Move ONE email to Trash (use bulk_email for several). The user must approve.",
              params(["uid"], uid=uid, folder=folder, account=account),
              run(lambda a: box(a).move(a.get("folder") or "INBOX", str(a["uid"]), "trash")),
              confirm=lambda a: f"Move uid {a.get('uid')} in {a.get('folder') or 'INBOX'} "
